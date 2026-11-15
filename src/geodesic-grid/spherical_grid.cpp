@@ -67,10 +67,8 @@ SphericalGrid::~SphericalGrid() {
 //! \brief set Cartesian coordinates corresponding to radius at spherical surface
 
 void SphericalGrid::SetInterpolationCoordinates() {
-  // NOTE(@pdmullen): if constructing a SphericalGrid to interface with Cartesian Kerr-
-  // Schild data, the SphericalGrid radius is assumed to correspond to a spherical Kerr-
-  // Schild radius, meaning that when setting the x1, x2, and x3 interpolation coordinates
-  // we must translate between the two coordinate systems.
+  // For Kerr, the caller supplies the spheroidal radius in the mesh's spatial
+  // coordinates. KS and harmonic-sliced KS use r_bl, Cartesian harmonic uses r_bl - M.
   if (pmy_pack->pcoord->is_general_relativistic ||
       pmy_pack->pcoord->is_dynamical_relativistic) {
     for (int n=0; n<nangles; ++n) {
