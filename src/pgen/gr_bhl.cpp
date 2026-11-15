@@ -5,7 +5,9 @@
 //========================================================================================
 //! \file gr_bhl.cpp
 //! \brief GR hydro BHL accretion onto a Kerr black hole (G = c = M = 1),
-//! with the wind blowing toward -x. The coordinates are Cartesian KS.
+//! with the wind blowing toward -x. The coordinates are Cartesian KS,
+//! Cartesian harmonic (-DCARTESIAN_HARMONIC=ON), or harmonic-sliced
+//! Cartesian KS (-DHARMONIC_SLICED_KS=ON).
 
 #include <algorithm>
 #include <cmath>
@@ -62,6 +64,15 @@ BhlParameters bhl;
 // recovering the source-plane primitives does not modify u0 (see BhlBoundary).
 // Released by a Kokkos finalize hook so that the View does not outlive Kokkos.
 DvceArray5D<Real> bhl_cons_scratch;
+
+// Boyer-Lindquist radius minus the Cartesian spheroidal radius. The shift is
+// M in Cartesian harmonic coordinates and zero with Kerr-Schild spatial
+// coordinates.
+#if CARTESIAN_HARMONIC_ENABLED
+constexpr Real kRShift = 1.0;
+#else
+constexpr Real kRShift = 0.0;
+#endif
 
 void BhlBoundary(Mesh *pm);
 void BhlHistory(HistoryData *pdata, Mesh *pm);
@@ -125,8 +136,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   const auto &coord = pmbp->pcoord->coord_data;
   const auto eos = pmbp->phydro->peos->eos_data;
-  if (!eos.is_ideal || !std::isfinite(eos.gamma) ||
-      eos.gamma <= 1.0 || eos.gamma > 2.0) {
+  if (!eos.is_ideal || !std::isfinite(eos.gamma) || eos.gamma <= 1.0 ||
+      eos.gamma > 2.0) {
     Fatal("gr_bhl requires an ideal-gas internal-energy EOS with 1 < gamma <= "
           "2.");
   }
@@ -191,8 +202,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     for (int d = 0; d < 3; ++d) {
       const bool fold_lo = d > 0 && lo[d] == 0.0 &&
                            pmy_mesh_->mesh_bcs[2 * d] == BoundaryFlag::reflect;
-      const bool fold_hi = d > 0 && hi[d] == 0.0 &&
-                           pmy_mesh_->mesh_bcs[2 * d + 1] == BoundaryFlag::reflect;
+      const bool fold_hi =
+          d > 0 && hi[d] == 0.0 &&
+          pmy_mesh_->mesh_bcs[2 * d + 1] == BoundaryFlag::reflect;
       bhl.fold[d] = fold_lo ? 1 : (fold_hi ? -1 : 0);
       bhl.symmetry_factor *= (bhl.fold[d] != 0) ? 2 : 1;
       Real &extent = (d < 2) ? extent_xy : extent_z;
@@ -202,19 +214,20 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         extent = std::min(extent, hi[d]);
     }
     for (std::size_t n = 0; n < flux_radii.size(); ++n) {
-      const Real radius = flux_radii[n];
-      if (std::hypot(radius, coord.bh_spin) >= extent_xy ||
-          radius >= extent_z || radius < horizon) {
+      const Real r_BL = flux_radii[n];
+      const Real r_spheroidal = r_BL - kRShift;
+      if (std::hypot(r_spheroidal, coord.bh_spin) >= extent_xy ||
+          r_spheroidal >= extent_z || r_BL < horizon) {
         Fatal("Flux spheres must lie at or outside the horizon and inside "
               "the full mesh.");
       }
-      if (std::find(flux_radii.begin(), flux_radii.begin() + n, radius) !=
+      if (std::find(flux_radii.begin(), flux_radii.begin() + n, r_BL) !=
           flux_radii.begin() + n) {
         Fatal("flux_radii must not duplicate a surface, including the horizon "
               "(flux0).");
       }
       spherical_grids.push_back(
-          std::make_unique<SphericalGrid>(pmbp, nlev, radius, ninterp));
+          std::make_unique<SphericalGrid>(pmbp, nlev, r_spheroidal, ninterp));
       if (bhl.symmetry_factor > 1)
         spherical_grids.back()->FoldInterpolationCoordinates(bhl.fold);
       user_hist_tags.push_back("flux" + std::to_string(n));
@@ -426,13 +439,14 @@ void BhlBoundary(Mesh *pm) {
           w.vz = w0(m, IVZ, k, j, i);
           HydCons1D u;
           SingleP2C_IdealGRHyd(glower, gupper, w, gamma, u);
-          u0(m, IDN, k, j, i) = u.d;
-          u0(m, IEN, k, j, i) = u.e;
-          u0(m, IM1, k, j, i) = u.mx;
-          u0(m, IM2, k, j, i) = u.my;
-          u0(m, IM3, k, j, i) = u.mz;
+          const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
+          u0(m, IDN, k, j, i) = sqrt_mg * u.d;
+          u0(m, IEN, k, j, i) = sqrt_mg * u.e;
+          u0(m, IM1, k, j, i) = sqrt_mg * u.mx;
+          u0(m, IM2, k, j, i) = sqrt_mg * u.my;
+          u0(m, IM3, k, j, i) = sqrt_mg * u.mz;
           for (int n = nhydro; n < nvars; ++n)
-            u0(m, n, k, j, i) = u.d * w0(m, n, k, j, i);
+            u0(m, n, k, j, i) = sqrt_mg * u.d * w0(m, n, k, j, i);
         });
   }
 }
@@ -460,28 +474,36 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
   for (int n = 0; n < pdata->nhist; ++n)
     pdata->label[n] = labels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
-  pdata->header_params = {{"radius", grid.radius},
+  // The flux surface has constant spheroidal radius in the mesh coordinates:
+  //  * r_BL with KS spatial coordinates (KS and harmonic-sliced KS)
+  //  * R = r_BL - M in Cartesian harmonic coordinates.
+  const Real r_spheroidal = grid.radius;
+  const Real r_BL = r_spheroidal + kRShift;
+  pdata->header_params = {{"radius", r_BL},
                           {"nangles", static_cast<Real>(grid.nangles)},
                           {"flux_ninterp", static_cast<Real>(grid.ninterp)}};
 
   // Angles owned by another rank interpolate to zero and add nothing here;
   // the history writer sums the ranks.
   grid.InterpolateToSphere(phydro->nhydro, phydro->w0);
-  const Real r = grid.radius;
   for (int n = 0; n < grid.nangles; ++n) {
     const Real rho = grid.interp_vals.h_view(n, IDN);
     const Real eint = grid.interp_vals.h_view(n, IEN);
     // Position of this point on the sphere, in mesh coordinates:
-    //   x + i y = (r + i a) exp(i phi) sin(theta),
-    //   z = r cos(theta),
+    //   x + i y = (r_spheroidal + i a) exp(i phi) sin(theta),
+    //   z = r_spheroidal cos(theta),
     // where phi is the ingoing-Kerr angle. Compute it from the angles rather
     // than reading grid.interp_coord: with mirror symmetry, a point outside the
     // mesh is sampled at its mirror image, and interp_coord stores the image.
     const Real theta = grid.polar_pos.h_view(n, 0);
     const Real phi = grid.polar_pos.h_view(n, 1);
-    const Real pos[3] = {(r * cos(phi) - spin * sin(phi)) * sin(theta),
-                         (r * sin(phi) + spin * cos(phi)) * sin(theta),
-                         r * cos(theta)};
+    const Real cos_theta = cos(theta);
+    // Cartesian coordinate values ("mesh coordinates").
+    // - Equals x_KS without any flag or using HARMONIC_SLICED_KS
+    // - Equals x_H if using CARTESIAN_HARMONIC
+    const Real pos[3] = {(r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta),
+                         (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta),
+                         r_spheroidal * cos_theta};
     const Real x = pos[0], y = pos[1], z = pos[2];
     Real uu[3] = {grid.interp_vals.h_view(n, IVX),
                   grid.interp_vals.h_view(n, IVY),
@@ -498,25 +520,29 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     Real u_upper[4], u_lower[4];
     FourVelocity(glower, gupper, uu, u_upper, u_lower);
 
-    // Project onto the spherical KS radial direction and apply the area
-    // measure.
-    const Real denom = 2.0 * SQR(r) - (SQR(x) + SQR(y) + SQR(z)) + SQR(spin);
-    const Real dr[3] = {r * x / denom, r * y / denom,
-                        (r + SQR(spin) / r) * z / denom};
+    const Real denom = 2.0 * SQR(r_spheroidal) -
+                       (SQR(x) + SQR(y) + SQR(z)) + SQR(spin);
+    // Equals dr_BL/dx_KS without any flag or using HARMONIC_SLICED_KS
+    // Equals dR/dx_H if using CARTESIAN_HARMONIC
+    // Either way ur below is u^{r_BL}, since R and r_BL differ by a constant.
+    const Real dr[3] = {r_spheroidal * x / denom, r_spheroidal * y / denom,
+                        (r_spheroidal + SQR(spin) / r_spheroidal) * z / denom};
     const Real ur =
         dr[0] * u_upper[1] + dr[1] * u_upper[2] + dr[2] * u_upper[3];
-    const Real area = (SQR(r) + SQR(spin * cos(grid.polar_pos.h_view(n, 0)))) *
-                      grid.solid_angles.h_view(n);
+
+    // The grid's solid angle already includes sin(theta).
+    const Real dOmega = grid.solid_angles.h_view(n);
+    const Real sqrtdet_dOmega = (SQR(r_BL) + SQR(spin * cos_theta)) * dOmega;
     const Real enthalpy = rho + gamma * eint;
 
-    pdata->hdata[0] -= rho * ur * area;
-    pdata->hdata[1] += enthalpy * ur * u_lower[0] * area;
+    pdata->hdata[0] -= rho * ur * sqrtdet_dOmega;
+    pdata->hdata[1] += enthalpy * ur * u_lower[0] * sqrtdet_dOmega;
     pdata->hdata[2] +=
-        enthalpy * ur * (-y * u_lower[1] + x * u_lower[2]) * area;
+        enthalpy * ur * (-y * u_lower[1] + x * u_lower[2]) * sqrtdet_dOmega;
     for (int d = 0; d < 3; ++d) {
       pdata->hdata[3 + d] +=
           (enthalpy * ur * u_lower[d + 1] + (gamma - 1.0) * eint * dr[d]) *
-          area;
+          sqrtdet_dOmega;
     }
   }
 }
@@ -525,11 +551,10 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 // Integrate over the active cells of volume n (tag volume<n>). The volumes are
 // nested: volume_rmin (default horizon) < r_BL < volume_radii[n] (default
 // flux_radii, capped by volume_integral_rmax).
-//   Gr_i = int (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on the gas),
+//   Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on the gas),
 //   Nw_i = int rho x_i/|x|^3 d^3x (Newtonian force on the hole, so
 //     Gr_i ~ -Nw_i in the Newtonian limit),
-//   T^t_i = int T^t_i d^3x.
-// Here sqrt(-g) = 1 (Cartesian KS).
+//   T^t_i = int sqrt(-g) T^t_i d^3x.
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
   const auto indcs = pm->mb_indcs;
@@ -564,11 +589,8 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
                                    size.d_view(m).x2min, size.d_view(m).x2max);
         const Real z = CellCenterX(k - indcs.ks, indcs.nx3,
                                    size.d_view(m).x3min, size.d_view(m).x3max);
-        const Real rad2 = SQR(x) + SQR(y) + SQR(z);
-        const Real rks2 =
-            0.5 * (rad2 - SQR(spin) +
-                   sqrt(SQR(rad2 - SQR(spin)) + 4.0 * SQR(spin * z)));
-        if (rks2 <= SQR(rmin) || rks2 >= SQR(rmax))
+        const Real r_BL = BoyerLindquistRadius(x, y, z, false, spin);
+        if (r_BL <= rmin || r_BL >= rmax)
           return;
 
         Real glower[4][4], gupper[4][4];
@@ -587,6 +609,8 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         ComputeMetricDerivatives(x, y, z, false, spin, dg[0], dg[1], dg[2]);
         const Real vol =
             size.d_view(m).dx1 * size.d_view(m).dx2 * size.d_view(m).dx3;
+        const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
+        const Real rad2 = SQR(x) + SQR(y) + SQR(z);
         const Real pos[3] = {x, y, z};
         for (int d = 0; d < 3; ++d) {
           Real source = 0.0;
@@ -600,19 +624,18 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
               source += (mu == nu ? 0.5 : 1.0) * dg[d][mu][nu] * stress;
             }
           }
-          accum.the_array[d] += vol * source;
+          accum.the_array[d] += vol * sqrt_mg * source;
           accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
           accum.the_array[6 + d] +=
-              vol * enthalpy * u_upper[0] * u_lower[d + 1];
+              vol * sqrt_mg * enthalpy * u_upper[0] * u_lower[d + 1];
         }
       },
       sum);
   // Column n is the (n % 3) component: zero if odd under a mirror plane, else
   // scaled to the full domain.
   for (int n = 0; n < pdata->nhist; ++n) {
-    pdata->hdata[n] = (bhl.fold[n % 3] != 0)
-                          ? 0.0
-                          : bhl.symmetry_factor * sum.the_array[n];
+    pdata->hdata[n] =
+        (bhl.fold[n % 3] != 0) ? 0.0 : bhl.symmetry_factor * sum.the_array[n];
   }
 }
 
