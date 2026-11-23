@@ -84,9 +84,11 @@ M_total       = 1.9               # debris mass parameter [M_sun]; the profile h
 density_scale = 1.0e-6            # physical density of code rho = 1 [g/cm^3]
 mu            = 0.6               # mean molecular weight (default 0.6); p_gas = rho k_B T / (mu m_u)
 
-# Flux and volume diagnostics -> <basename>.user.flux<n>.hst, .user.volume.hst
-user_hist   = true          # enroll mdot/edot/ldot through flux_radii, and
-                            # mass/energy/eint volume integrals
+# Flux, volume, and global diagnostics -> <basename>.user.flux<n>.hst,
+# .user.volume.hst, .user.global.hst
+user_hist   = true          # enroll mdot/edot/ldot through flux_radii,
+                            # mass/energy/eint volume integrals, and
+                            # bound/unbound mass, Lz, eint (global)
 flux_radii  = 2, 3, 5, 10   # extra comma-separated KS radii [r_g] (default: 12, 24);
                             # the outer horizon 1+sqrt(1-a^2) is always added as flux0
 flux_nlev    = 10           # angular resolution: 10*nlev^2+2 points

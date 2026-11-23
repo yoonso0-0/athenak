@@ -439,12 +439,15 @@ void HistoryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       }
 
       // Header lines: format marker, represented symmetry factor, any problem-specific
-      // parameters (header_params), column labels.
+      // notes (header_notes) and parameters (header_params), column labels.
       // Each output instance appends its header once, including after restart.
       if (!(data.header_written)) {
         int iout = 1;
         std::fprintf(pfile,"# Athena++ history data\n");
         std::fprintf(pfile,"# symmetry_factor=%d\n", data.symmetry_factor);
+        for (const auto &note : data.header_notes) {
+          std::fprintf(pfile,"# %s\n", note.c_str());
+        }
         for (const auto &param : data.header_params) {
           std::fprintf(pfile,"# %s=%.10g\n", param.first.c_str(),
                        static_cast<double>(param.second));
