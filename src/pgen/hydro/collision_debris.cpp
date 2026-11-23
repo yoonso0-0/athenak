@@ -39,9 +39,20 @@
 //!   - flux_ninterp: interpolation points per axis (default -1 = 2*nghost)
 //!   - each header records radius, nangles, and flux_ninterp
 //!
+//! Volume diagnostics (<problem>/user_hist = true):
+//!   - one history file <basename>.user.volume.hst with mass, energy, and eint
+//!     summed over the cells outside the outer horizon (see VolumeIntegrals)
+//!   - the header records r_min, the outer horizon radius
+//!
+//! Global diagnostics (<problem>/user_hist = true):
+//!   - one history file <basename>.user.global.hst with L_z and eint over
+//!     the same region as the volume file, and their bound (_b) and unbound
+//!     (_ub) parts, which skip density-floored cells (see GlobalIntegrals)
+//!
 //! Equatorial symmetry: with a reflecting boundary at z = 0 the mesh may cover
 //! only the upper or the lower half. The flux surfaces then still integrate
-//! the full sphere, and the headers record symmetry_factor=2.
+//! the full sphere, the volume and global integrals are doubled to the full
+//! domain, and the headers record symmetry_factor=2.
 
 #include <algorithm>
 #include <cmath>
@@ -70,10 +81,14 @@
 
 namespace {
 void NoInflowBoundary(Mesh *pm);
+void UserHistory(HistoryData *pdata, Mesh *pm);
 void AccretionFluxes(HistoryData *pdata, Mesh *pm);
+void VolumeIntegrals(HistoryData *pdata, Mesh *pm);
+void GlobalIntegrals(HistoryData *pdata, Mesh *pm);
 
 // Equatorial fold of the flux surfaces: +1 (-1) maps every point onto the
 // upper (lower) half-domain by reflection through z = 0; 0 means no fold.
+// A nonzero fold also doubles the volume integrals to the full domain.
 // The equatorial plane is the only reflection symmetry of a spinning Kerr
 // metric.
 int equatorial_fold = 0;
@@ -371,8 +386,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     std::exit(EXIT_FAILURE);
   }
   auto *phydro = pmbp->phydro;
-  // Optional temperature floor in kelvin, converted with <problem>/mu; overrides
-  // <hydro>/tfloor. Set on restarts too, since the EOS floors are re-read from input.
+  // Optional temperature floor in kelvin, converted with <problem>/mu;
+  // overrides <hydro>/tfloor. Set on restarts too, since the EOS floors are
+  // re-read from input.
   if (pin->DoesParameterExist("problem", "tfloor_kelvin")) {
     const Real mu = pin->GetOrAddReal("problem", "mu", 0.6);
     const Real t_kelvin = pin->GetReal("problem", "tfloor_kelvin");
@@ -390,7 +406,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   // Callbacks and flux surfaces are set up on restarts too.
   user_bcs_func = NoInflowBoundary;
-  user_hist_func = AccretionFluxes;
+  user_hist_func = UserHistory;
   if (user_hist) {
     if (!pmy_mesh_->three_d) {
       Fatal("<problem>/user_hist requires a 3D mesh for spherical flux "
@@ -436,6 +452,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       }
       user_hist_tags.push_back("flux" + std::to_string(n));
     }
+    // Volume and global integrals come after the flux files (see UserHistory).
+    user_hist_tags.push_back("volume");
+    user_hist_tags.push_back("global");
   }
   if (restart)
     return;
@@ -838,6 +857,21 @@ void NoInflowBoundary(Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \brief Route each user history file: flux<n> for the spherical grids, then
+//! the volume and global integrals.
+
+void UserHistory(HistoryData *pdata, Mesh *pm) {
+  const int ngrids = static_cast<int>(pm->pgen->spherical_grids.size());
+  if (pdata->user_index < ngrids) {
+    AccretionFluxes(pdata, pm);
+  } else if (pdata->user_index == ngrids) {
+    VolumeIntegrals(pdata, pm);
+  } else {
+    GlobalIntegrals(pdata, pm);
+  }
+}
+
+//----------------------------------------------------------------------------------------
 //! \brief Integrate hydro fluxes through a constant-r Kerr-Schild surface,
 //! with dA = sqrt(-g) dtheta dphi = (r^2 + a^2 cos^2 theta) dOmega.
 //! Signs match gr_torus:
@@ -921,6 +955,243 @@ void AccretionFluxes(HistoryData *pdata, Mesh *pm) {
     pdata->hdata[1] -= enthalpy * ur * ucov[0] * area;
     pdata->hdata[2] += enthalpy * ur * u_phi * area;
   }
+}
+
+//----------------------------------------------------------------------------------------
+//! \brief Volume integrals written to <basename>.user.volume.hst.
+//!
+//! Region: every active cell whose center lies outside the outer horizon,
+//!   r_KS > r_min = 1 + sqrt(1 - a^2)   (also applied with minkowski = true),
+//! i.e. the region bounded by flux0. With the horizon resolved, mass changes
+//! only through -mdot(flux0), the outer boundary, and floors. If the horizon
+//! fits inside the central cells (dx >~ r_min), no cell is cut and accreted
+//! gas stays in the sum.
+//!
+//! Columns (d^3x = dx dy dz, sqrt(-g) = 1 in Cartesian Kerr-Schild):
+//!
+//!   column   | quantity                   | integral           | per cell (x vol)
+//!   ---------+----------------------------+--------------------+--------------------
+//!   mass     | rest mass                  | int rho u^t d^3x   | u0(IDN)
+//!   energy   | total energy, incl. rest   | -int T^t_t d^3x    | u0(IDN) - u0(IEN)
+//!            | mass (same sign as edot)   |                    |
+//!   eint     | internal energy density,  | int e u^t d^3x     | u0(IDN) e / rho
+//!            | measured in fluid frame    | = int (e/rho) dM   |
+//!
+//!   rho = w0(IDN), e = w0(IEN). The conserved variables are u0(IDN) = rho u^t
+//!   and u0(IEN) = T^t_t + rho u^t, so energy = -int T^t_t d^3x.
+//!
+//! Equatorial symmetry: on a half-domain mesh every column is doubled to the
+//! full domain and the header records symmetry_factor=2.
+
+void VolumeIntegrals(HistoryData *pdata, Mesh *pm) {
+  auto *pmbp = pm->pmb_pack;
+  auto *phydro = pmbp->phydro;
+  const Real spin = pmbp->pcoord->coord_data.bh_spin;
+  const Real r_min = 1.0 + std::sqrt(1.0 - SQR(spin));
+  constexpr int nvol = 3;
+  static_assert(nvol <= NHISTORY_VARIABLES, "Too many volume integral columns");
+  pdata->nhist = nvol;
+  pdata->label[0] = "mass";
+  pdata->label[1] = "energy";
+  pdata->label[2] = "eint";
+  pdata->symmetry_factor = (equatorial_fold == 0) ? 1 : 2;
+  pdata->header_params = {{"r_min", r_min}};
+
+  auto &u0 = phydro->u0;
+  auto &w0 = phydro->w0;
+  auto &size = pmbp->pmb->mb_size;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, nx1 = indcs.nx1;
+  const int js = indcs.js, nx2 = indcs.nx2;
+  const int ks = indcs.ks, nx3 = indcs.nx3;
+  const int nkji = nx3 * nx2 * nx1;
+  const int nji = nx2 * nx1;
+  const int nmkji = pmbp->nmb_thispack * nkji;
+
+  array_sum::GlobalSum sum;
+  Kokkos::parallel_reduce(
+      "DebrisVolumeSums", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+      KOKKOS_LAMBDA(const int idx, array_sum::GlobalSum &mb_sum) {
+        // m, k, j, i, with k, j, i relative to the first active cell
+        const int m = idx / nkji;
+        const int k = (idx - m * nkji) / nji;
+        const int j = (idx - m * nkji - k * nji) / nx1;
+        const int i = idx - m * nkji - k * nji - j * nx1;
+        array_sum::GlobalSum cell; // zero-initialized
+
+        const auto &mb = size.d_view(m);
+        const Real x = CellCenterX(i, nx1, mb.x1min, mb.x1max);
+        const Real y = CellCenterX(j, nx2, mb.x2min, mb.x2max);
+        const Real z = CellCenterX(k, nx3, mb.x3min, mb.x3max);
+        // Kerr-Schild r at the cell center
+        const Real r2 = SQR(x) + SQR(y) + SQR(z) - SQR(spin);
+        const Real r_ks =
+            sqrt(0.5 * (r2 + sqrt(SQR(r2) + 4.0 * SQR(spin * z))));
+        if (r_ks > r_min) {
+          const int kk = k + ks, jj = j + js, ii = i + is;
+          const Real vol = mb.dx1 * mb.dx2 * mb.dx3;
+          const Real dmass = vol * u0(m, IDN, kk, jj, ii);
+          cell.the_array[0] = dmass;
+          cell.the_array[1] = dmass - vol * u0(m, IEN, kk, jj, ii);
+          cell.the_array[2] =
+              dmass * w0(m, IEN, kk, jj, ii) / w0(m, IDN, kk, jj, ii);
+        }
+        mb_sum += cell;
+      },
+      Kokkos::Sum<array_sum::GlobalSum>(sum));
+
+  // A half-domain mesh holds half of each integral.
+  const Real factor = static_cast<Real>(pdata->symmetry_factor);
+  for (int n = 0; n < nvol; ++n)
+    pdata->hdata[n] = factor * sum.the_array[n];
+}
+
+//----------------------------------------------------------------------------------------
+//! \brief Bound/unbound integrals written to <basename>.user.global.hst.
+//!
+//! Region: same as VolumeIntegrals (cell centers at r_KS > r_min). Columns
+//! with a _b (bound) or _ub (unbound) postfix also skip density-floored cells,
+//! rho <= dfloor: C2P floors, C2P failures, and the initial background all
+//! leave rho = dfloor exactly. The header states this and records dfloor.
+//!
+//! Criteria, from the cell-centered primitives and metric:
+//!   geodesic:  bound if -u_t < 1                                  (M_geo_b)
+//!   Bernoulli: bound if -h u_t < 1, h = (rho + e + p) / rho     (all others)
+//!   a cell at exactly 1 counts as unbound.
+//!
+//! Columns (d^3x = dx dy dz, sqrt(-g) = 1 in Cartesian Kerr-Schild):
+//!
+//!   column   | quantity                         | per cell (x vol)
+//!   ---------+----------------------------------+------------------------------
+//!   M_geo_b  | rest mass, geodesically bound    | u0(IDN)
+//!   M_b      | rest mass, Bernoulli bound       | u0(IDN)
+//!   M_ub     | rest mass, Bernoulli unbound     | u0(IDN)
+//!   Lz       | int T^t_phi d^3x, all cells      | x u0(IM2) - y u0(IM1)
+//!   Lz_b     | Lz, Bernoulli bound              |   (T^t_phi = x T^t_y - y T^t_x)
+//!   Lz_ub    | Lz, Bernoulli unbound            |
+//!   eint     | int e u^t d^3x, all cells        | u0(IDN) e / rho
+//!   eint_b   | eint, Bernoulli bound            |
+//!   eint_ub  | eint, Bernoulli unbound          |
+//!
+//! eint equals the volume file's eint; M_b + M_ub, Lz_b + Lz_ub, and
+//! eint_b + eint_ub fall short of mass, Lz, and eint by the floored cells. Lz
+//! has the sign of ldot: > 0 for prograde gas. Labels stay within the 10
+//! characters the history header prints.
+//!
+//! Equatorial symmetry: every column is even under z -> -z, so a half-domain
+//! mesh doubles each to the full domain and the header records
+//! symmetry_factor=2.
+
+void GlobalIntegrals(HistoryData *pdata, Mesh *pm) {
+  auto *pmbp = pm->pmb_pack;
+  auto *phydro = pmbp->phydro;
+  const bool minkowski = pmbp->pcoord->coord_data.is_minkowski;
+  const Real spin = pmbp->pcoord->coord_data.bh_spin;
+  const auto eos = phydro->peos->eos_data;
+  const Real dfloor = eos.dfloor;
+  const Real r_min = 1.0 + std::sqrt(1.0 - SQR(spin));
+  constexpr int nglob = 9;
+  static_assert(nglob <= NHISTORY_VARIABLES,
+                "Too many global integral columns");
+  pdata->nhist = nglob;
+  pdata->label[0] = "M_geo_b";
+  pdata->label[1] = "M_b";
+  pdata->label[2] = "M_ub";
+  pdata->label[3] = "Lz";
+  pdata->label[4] = "Lz_b";
+  pdata->label[5] = "Lz_ub";
+  pdata->label[6] = "eint";
+  pdata->label[7] = "eint_b";
+  pdata->label[8] = "eint_ub";
+  pdata->symmetry_factor = (equatorial_fold == 0) ? 1 : 2;
+  pdata->header_notes = {
+      "_b/_ub: bound/unbound by -h u_t < 1 (M_geo_b: -u_t < 1); these "
+      "columns ignore density-floored cells, rho <= dfloor"};
+  pdata->header_params = {{"r_min", r_min}, {"dfloor", dfloor}};
+
+  auto &u0 = phydro->u0;
+  auto &w0 = phydro->w0;
+  auto &size = pmbp->pmb->mb_size;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, nx1 = indcs.nx1;
+  const int js = indcs.js, nx2 = indcs.nx2;
+  const int ks = indcs.ks, nx3 = indcs.nx3;
+  const int nkji = nx3 * nx2 * nx1;
+  const int nji = nx2 * nx1;
+  const int nmkji = pmbp->nmb_thispack * nkji;
+
+  array_sum::GlobalSum sum;
+  Kokkos::parallel_reduce(
+      "DebrisGlobalSums", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+      KOKKOS_LAMBDA(const int idx, array_sum::GlobalSum &mb_sum) {
+        // m, k, j, i, with k, j, i relative to the first active cell
+        const int m = idx / nkji;
+        const int k = (idx - m * nkji) / nji;
+        const int j = (idx - m * nkji - k * nji) / nx1;
+        const int i = idx - m * nkji - k * nji - j * nx1;
+        array_sum::GlobalSum cell; // zero-initialized
+
+        const auto &mb = size.d_view(m);
+        const Real x = CellCenterX(i, nx1, mb.x1min, mb.x1max);
+        const Real y = CellCenterX(j, nx2, mb.x2min, mb.x2max);
+        const Real z = CellCenterX(k, nx3, mb.x3min, mb.x3max);
+        // Kerr-Schild r at the cell center
+        const Real r2 = SQR(x) + SQR(y) + SQR(z) - SQR(spin);
+        const Real r_ks =
+            sqrt(0.5 * (r2 + sqrt(SQR(r2) + 4.0 * SQR(spin * z))));
+        if (r_ks > r_min) {
+          const int kk = k + ks, jj = j + js, ii = i + is;
+          const Real rho = w0(m, IDN, kk, jj, ii);
+          const Real eint = w0(m, IEN, kk, jj, ii);
+          const Real uu[3] = {w0(m, IVX, kk, jj, ii), w0(m, IVY, kk, jj, ii),
+                              w0(m, IVZ, kk, jj, ii)};
+
+          // u_t from the primitive velocity and metric
+          Real glower[4][4], gupper[4][4];
+          ComputeMetricAndInverse(x, y, z, minkowski, spin, glower, gupper);
+          Real q = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            for (int b = 0; b < 3; ++b)
+              q += glower[a + 1][b + 1] * uu[a] * uu[b];
+          }
+          const Real alpha = sqrt(-1.0 / gupper[0][0]);
+          const Real lorentz = sqrt(1.0 + q);
+          Real u_t = glower[0][0] * lorentz / alpha;
+          for (int a = 0; a < 3; ++a)
+            u_t +=
+                glower[0][a + 1] * (uu[a] - alpha * lorentz * gupper[0][a + 1]);
+          const Real enthalpy = eos.is_lte_gas_rad
+              ? lte::EnthalpyDensity(eos, rho, eint, lte::Pressure(eos, rho, eint))/rho
+              : 1.0 + eos.gamma*eint/rho;
+          // 0 for Bernoulli-bound gas, 1 for unbound
+          const int unbound = (-enthalpy * u_t < 1.0) ? 0 : 1;
+          // The density floor leaves rho = dfloor exactly; such cells enter
+          // only the totals Lz and eint.
+          const bool floored = !(rho > dfloor);
+
+          const Real vol = mb.dx1 * mb.dx2 * mb.dx3;
+          const Real dmass = vol * u0(m, IDN, kk, jj, ii);
+          const Real dlz =
+              vol * (x * u0(m, IM2, kk, jj, ii) - y * u0(m, IM1, kk, jj, ii));
+          const Real deint = dmass * eint / rho;
+          cell.the_array[3] = dlz;
+          cell.the_array[6] = deint;
+          if (!floored) {
+            if (-u_t < 1.0)
+              cell.the_array[0] = dmass;
+            cell.the_array[1 + unbound] = dmass;
+            cell.the_array[4 + unbound] = dlz;
+            cell.the_array[7 + unbound] = deint;
+          }
+        }
+        mb_sum += cell;
+      },
+      Kokkos::Sum<array_sum::GlobalSum>(sum));
+
+  // A half-domain mesh holds half of each integral.
+  const Real factor = static_cast<Real>(pdata->symmetry_factor);
+  for (int n = 0; n < nglob; ++n)
+    pdata->hdata[n] = factor * sum.the_array[n];
 }
 
 } // namespace

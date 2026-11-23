@@ -192,6 +192,8 @@ struct HistoryData {
   int symmetry_factor = 1;  // Reflected copies represented; standard histories use 1
   // Extra "# name=value" header lines (e.g. radii) written after symmetry_factor
   std::vector<std::pair<std::string, Real>> header_params;
+  // Extra "# text" header lines written before header_params
+  std::vector<std::string> header_notes;
   int user_index;         // UserDefined only: position of this file among the user files
   std::string user_tag;   // UserDefined only: file name suffix, ".user.<tag>.hst" if set
   // constructor

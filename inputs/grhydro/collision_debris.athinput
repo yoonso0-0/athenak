@@ -100,8 +100,11 @@ mu            = 0.6               # mean molecular weight (default 0.6); p_gas =
 #   The fitted temperature is only printed at startup, next to the
 #   temperature the EOS assigns to rho u.
 
-# Spherical flux diagnostics -> <basename>.user.flux<n>.hst
-user_hist   = true          # enroll mdot/edot/ldot through flux_radii
+# Flux, volume, and global diagnostics -> <basename>.user.flux<n>.hst,
+# .user.volume.hst, .user.global.hst
+user_hist   = true          # enroll mdot/edot/ldot through flux_radii,
+                            # mass/energy/eint volume integrals, and
+                            # bound/unbound mass, Lz, eint (global)
 flux_radii  = 12, 24        # extra comma-separated KS radii [r_g] (default: 12, 24);
                             # the outer horizon 1+sqrt(1-a^2) is always added as flux0
 flux_nlev   = 5             # angular resolution: 10*nlev^2+2 points
