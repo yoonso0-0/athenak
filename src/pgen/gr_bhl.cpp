@@ -292,19 +292,72 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
              uu_inf = bhl.uu_inf;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
   const auto excision = pmbp->pcoord->excision_floor;
-  par_for(
-      "bhl_initial_state", DevExeSpace(), 0, pmbp->nmb_thispack - 1, ks,
-      indcs.ke, js, indcs.je, is, indcs.ie,
-      KOKKOS_LAMBDA(int m, int k, int j, int i) {
+  const auto size = pmbp->pmb->mb_size;
+  const Real spin = coord.bh_spin;
+  // Uniform 4-velocity u^i = (uu_inf, 0, 0) for r_BL >= wind_rmin and u^i = 0
+  // inside; u^t from normalization, then uu^i = u^i + alpha^2 u^t g^{ti}.
+  // Where g_tt >= 0 (ergoregion: no unique future-directed u^t) or
+  // alpha*u^t > gamma_max, leave uu^i = 0 and set the density to dfloor.
+  const Real dfloor = eos.dfloor;
+  const Real gamma_max = eos.gamma_max;
+  const Real wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nkji = nx3 * nx2 * nx1, nji = nx2 * nx1;
+  int nfallback = 0;
+  Kokkos::parallel_reduce(
+      "bhl_initial_state",
+      Kokkos::RangePolicy<>(DevExeSpace(), 0, pmbp->nmb_thispack * nkji),
+      KOKKOS_LAMBDA(const int idx, int &nfb) {
+        const int m = idx / nkji;
+        const int k = (idx - m * nkji) / nji + ks;
+        const int j = ((idx - m * nkji) % nji) / nx1 + js;
+        const int i = idx % nx1 + is;
         const bool excised = excision(m, k, j, i);
         w0(m, IDN, k, j, i) = excised ? coord.dexcise : rho_inf;
         w0(m, IEN, k, j, i) = excised ? coord.pexcise / gm1 : eint_inf;
-        w0(m, IVX, k, j, i) = excised ? 0.0 : uu_inf;
-        w0(m, IVY, k, j, i) = 0.0;
-        w0(m, IVZ, k, j, i) = 0.0;
+        Real uu[3] = {0.0, 0.0, 0.0};
+        if (!excised) {
+          const Real x = CellCenterX(i - is, nx1, size.d_view(m).x1min,
+                                     size.d_view(m).x1max);
+          const Real y = CellCenterX(j - js, nx2, size.d_view(m).x2min,
+                                     size.d_view(m).x2max);
+          const Real z = CellCenterX(k - ks, nx3, size.d_view(m).x3min,
+                                     size.d_view(m).x3max);
+          Real glower[4][4], gupper[4][4];
+          ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
+          const Real ux =
+              (BoyerLindquistRadius(x, y, z, false, spin) >= wind_rmin)
+              ? uu_inf : 0.0;
+          const Real a = glower[0][0], b = 2.0 * glower[0][1] * ux,
+                     c = glower[1][1] * SQR(ux) + 1.0;
+          const Real alpha2 = -1.0 / gupper[0][0];
+          const Real ut = (a < 0.0)
+              ? (b + sqrt(SQR(b) - 4.0 * a * c)) / (-2.0 * a) : 0.0;
+          if (a < 0.0 && sqrt(alpha2) * ut <= gamma_max) {
+            uu[0] = ux;
+            for (int d = 0; d < 3; ++d)
+              uu[d] += alpha2 * ut * gupper[0][d + 1];
+          } else {
+            w0(m, IDN, k, j, i) = dfloor;
+            ++nfb;
+          }
+        }
+        w0(m, IVX, k, j, i) = uu[0];
+        w0(m, IVY, k, j, i) = uu[1];
+        w0(m, IVZ, k, j, i) = uu[2];
         for (int n = nhydro; n < nvars; ++n)
           w0(m, n, k, j, i) = 0.0;
-      });
+      },
+      Kokkos::Sum<int>(nfallback));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &nfallback, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  if (global_variable::my_rank == 0) {
+    std::cout << "GR BHL init: " << nfallback
+              << " active cells with g_tt >= 0 or Lorentz factor > gamma_max"
+              << " get uu^i = 0 and rho = dfloor"
+              << std::endl;
+  }
   pmbp->phydro->peos->PrimToCons(w0, pmbp->phydro->u0, is, indcs.ie, js,
                                  indcs.je, ks, indcs.ke);
 }
