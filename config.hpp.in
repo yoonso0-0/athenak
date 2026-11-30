@@ -23,6 +23,9 @@
 // default=0 (false; use Kerr-Schild)
 #define CARTESIAN_HARMONIC_ENABLED @CARTESIAN_HARMONIC_ENABLED@
 
+// use harmonic time with Cartesian Kerr-Schild spatial coordinates? default=0 (false)
+#define HARMONIC_SLICED_KS_ENABLED @HARMONIC_SLICED_KS_ENABLED@
+
 // use MPI parallelization? default=0 (false)
 #define MPI_PARALLEL_ENABLED @MPI_PARALLEL_ENABLED@
 
