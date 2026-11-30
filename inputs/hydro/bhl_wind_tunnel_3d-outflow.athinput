@@ -74,8 +74,8 @@ user_hist = true        # flux<n>, vol<n>, and optional domain history files
 flux_radii = 1.2, 2.0    # mass, momentum and scalar fluxes through these spheres
 flux_nlev = 10           # 10*nlev^2+2 points (default 5)
 flux_ninterp = 2         # trilinear: monotone, and clear of the mask for r >= r_mask+2dx
-volume_radii = 2.0, 1000 # domain columns integrated over sphere_mask radius <= r < radius
-domain_hist = true      # mass, dM, scal-0, vol_s, dPx, fgrav1, fgrav1_s, DF_ambient, DF_outflow
+volume_radii = 2.0       # domain columns integrated over sphere_mask radius <= r < radius
+domain_hist = true      # whole-mesh integrals outside the mask, including tracer-weighted energies
 dens_inf  = 1.0         # upstream density
 v_inf     = 1.0         # upstream speed (mach_inf = 2)
 a_inf     = 0.5         # upstream sound speed: R_B = 2GM/(v_inf^2+a_inf^2) = 1.6

@@ -8,11 +8,13 @@
 //! \file hydro.hpp
 //  \brief definitions for Hydro class
 
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
 
 #include "athena.hpp"
+#include "coordinates/cell_locations.hpp"
 #include "diffusion/sts_types.hpp"
 #include "parameter_input.hpp"
 #include "tasklist/task_list.hpp"
@@ -64,6 +66,18 @@ struct HydroTaskIDs {
 };
 
 namespace hydro {
+
+// Return a cell center through the global mesh coordinates rather than a MeshBlock's
+// local endpoints. Equivalent cells then have bitwise-identical coordinates for every
+// MeshBlock decomposition. The rounded offset is exact for the required static mesh.
+// Code that must agree with the sphere mask on which cells are masked uses this too.
+KOKKOS_INLINE_FUNCTION
+Real SphereMaskCellCenter(int i, int is, Real block_min, Real dx,
+                          Real mesh_min, Real mesh_max) {
+  int global_n = static_cast<int>(floor((mesh_max-mesh_min)/dx + 0.5));
+  int block_offset = static_cast<int>(floor((block_min-mesh_min)/dx + 0.5));
+  return CellCenterX(block_offset+i-is, global_n, mesh_min, mesh_max);
+}
 
 //----------------------------------------------------------------------------------------
 //! \class Hydro
