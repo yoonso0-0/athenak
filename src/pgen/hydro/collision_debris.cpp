@@ -78,6 +78,12 @@ void AccretionFluxes(HistoryData *pdata, Mesh *pm);
 // metric.
 int equatorial_fold = 0;
 
+// Scratch conserved and primitive variables for NoInflowBoundary, so that it
+// writes only the ghost zones of u0 on user faces. Released by a Kokkos finalize
+// hook so that the Views do not outlive Kokkos.
+DvceArray5D<Real> cons_scratch;
+DvceArray5D<Real> prim_scratch;
+
 [[noreturn]] void Fatal(const std::string &message) {
   std::cerr << "### FATAL ERROR in " << __FILE__ << std::endl
             << message << std::endl;
@@ -708,9 +714,13 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 namespace {
 
 //----------------------------------------------------------------------------------------
-//! \brief Outflow ("diode") boundary as in gr_torus: copy primitives from the
-//! last active cell into the ghosts, clipping the normal-frame velocity normal
-//! to the face so that nothing flows in, then rebuild the conserved ghosts.
+//! \brief Outflow ("diode") boundary: fill the ghost zones of each MeshBlock on a
+//! user face from the primitives of its boundary layer (the last active cells),
+//! clipping the normal-frame velocity normal to the face so that nothing flows in.
+//! Only those ghost zones of u0 change. The boundary-layer primitives of the
+//! current stage are recovered from a copy of u0 into scratch, so neither w0 nor
+//! any active cell is modified (Hydro::ConToPrim follows and rebuilds w0 from u0),
+//! and MeshBlocks off the face keep the ghost zones their neighbours filled.
 
 void NoInflowBoundary(Mesh *pm) {
   auto *pmbp = pm->pmb_pack;
@@ -723,8 +733,8 @@ void NoInflowBoundary(Mesh *pm) {
   const int start[3] = {indcs.is, indcs.js, indcs.ks};
   const int end[3] = {indcs.ie, indcs.je, indcs.ke};
   const auto &mb_bcs = pmbp->pmb->mb_bcs;
+  const int nmb = pmbp->nmb_thispack;
   auto &u0 = phydro->u0;
-  auto &w0 = phydro->w0;
   const int nvars = phydro->nhydro + phydro->nscalars;
 
   // Sweep the faces in x1, x2, x3 order. Each sweep includes the transverse
@@ -736,47 +746,92 @@ void NoInflowBoundary(Mesh *pm) {
       const int face = 2 * axis + side;
       if (pm->mesh_bcs[face] != BoundaryFlag::user)
         continue;
+      bool on_face = false;
+      for (int m = 0; m < nmb && !on_face; ++m)
+        on_face = (mb_bcs.h_view(m, face) == BoundaryFlag::user);
+      if (!on_face)
+        continue;
+
+      if (cons_scratch.extent(0) != u0.extent(0) ||
+          cons_scratch.extent(1) != u0.extent(1) ||
+          cons_scratch.extent(2) != u0.extent(2) ||
+          cons_scratch.extent(3) != u0.extent(3) ||
+          cons_scratch.extent(4) != u0.extent(4)) {
+        static bool hook_registered = false;
+        if (!hook_registered) {
+          Kokkos::push_finalize_hook([]() {
+            cons_scratch = DvceArray5D<Real>();
+            prim_scratch = DvceArray5D<Real>();
+          });
+          hook_registered = true;
+        }
+        cons_scratch = DvceArray5D<Real>(
+            Kokkos::view_alloc("cons_scratch", Kokkos::WithoutInitializing),
+            u0.extent(0), u0.extent(1), u0.extent(2), u0.extent(3), u0.extent(4));
+        prim_scratch = DvceArray5D<Real>(
+            Kokkos::view_alloc("prim_scratch", Kokkos::WithoutInitializing),
+            u0.extent(0), u0.extent(1), u0.extent(2), u0.extent(3), u0.extent(4));
+      }
+      auto ucopy = cons_scratch;
+      auto wcopy = prim_scratch;
+
       const int edge = (side == 0) ? start[axis] : end[axis];
       const int direction = (side == 0) ? -1 : 1;
       int lo[3] = {0, 0, 0};
       int hi[3] = {nc[0] - 1, nc[1] - 1, nc[2] - 1};
-      lo[axis] = (side == 0) ? edge - ng : edge;
-      hi[axis] = (side == 0) ? edge : edge + ng;
 
-      // Refresh the primitives of the boundary cell and ghost slab on every
-      // block (as in gr_torus); only blocks on a user face are then
-      // overwritten.
-      phydro->peos->ConsToPrim(u0, w0, false, lo[0], hi[0], lo[1], hi[1], lo[2],
-                               hi[2]);
+      // Recover the boundary-layer primitives from a copy of u0: ConsToPrim also
+      // resets its input wherever a floor, the velocity ceiling, a c2p failure or
+      // excision applies. Hydro::ConToPrim recovers these cells for the stage and
+      // counts their events, so the event counters are left as they were.
+      lo[axis] = hi[axis] = edge;
+      par_for(
+          "collision_debris_bl_copy", DevExeSpace(), 0, nmb - 1, lo[2], hi[2],
+          lo[1], hi[1], lo[0], hi[0], KOKKOS_LAMBDA(int m, int k, int j, int i) {
+            for (int n = 0; n < nvars; ++n)
+              ucopy(m, n, k, j, i) = u0(m, n, k, j, i);
+          });
+      const EventCounters counters = pm->ecounter;
+      phydro->peos->ConsToPrim(ucopy, wcopy, false, lo[0], hi[0], lo[1], hi[1],
+                               lo[2], hi[2]);
+      pm->ecounter = counters;
+
+      // Fill the ghost primitives from the boundary layer.
       const int na = (axis == 0) ? nc[1] : nc[0];
       const int nb = (axis == 2) ? nc[1] : nc[2];
       par_for(
-          "collision_debris_boundary", DevExeSpace(), 0, pmbp->nmb_thispack - 1,
-          0, nvars - 1, 0, nb - 1, 0, na - 1,
-          KOKKOS_LAMBDA(int m, int n, int b, int a) {
-            if (mb_bcs.d_view(m, face) != BoundaryFlag::user)
-              return;
+          "collision_debris_boundary", DevExeSpace(), 0, nmb - 1, 0, nvars - 1,
+          0, nb - 1, 0, na - 1, KOKKOS_LAMBDA(int m, int n, int b, int a) {
             int src[3];
             src[0] = (axis == 0) ? edge : a;
             src[1] = (axis == 0) ? a : ((axis == 1) ? edge : b);
             src[2] = (axis == 2) ? edge : b;
-            Real value = w0(m, n, src[2], src[1], src[0]);
+            Real value = wcopy(m, n, src[2], src[1], src[0]);
             if (n == IVX + axis) {
               value = (side == 0) ? fmin(0.0, value) : fmax(0.0, value);
             }
             for (int g = 1; g <= ng; ++g) {
               int dst[3] = {src[0], src[1], src[2]};
               dst[axis] += direction * g;
-              w0(m, n, dst[2], dst[1], dst[0]) = value;
+              wcopy(m, n, dst[2], dst[1], dst[0]) = value;
             }
           });
 
-      // Convert back to conserved variables in the ghosts only, not in the
-      // active boundary cell.
+      // Convert the ghost primitives in scratch, then commit them to u0 only in
+      // MeshBlocks on the face.
       lo[axis] = (side == 0) ? edge - ng : edge + 1;
       hi[axis] = (side == 0) ? edge - 1 : edge + ng;
-      phydro->peos->PrimToCons(w0, u0, lo[0], hi[0], lo[1], hi[1], lo[2],
+      phydro->peos->PrimToCons(wcopy, ucopy, lo[0], hi[0], lo[1], hi[1], lo[2],
                                hi[2]);
+      par_for(
+          "collision_debris_ghost_commit", DevExeSpace(), 0, nmb - 1, lo[2],
+          hi[2], lo[1], hi[1], lo[0], hi[0],
+          KOKKOS_LAMBDA(int m, int k, int j, int i) {
+            if (mb_bcs.d_view(m, face) != BoundaryFlag::user)
+              return;
+            for (int n = 0; n < nvars; ++n)
+              u0(m, n, k, j, i) = ucopy(m, n, k, j, i);
+          });
     }
   }
 }
