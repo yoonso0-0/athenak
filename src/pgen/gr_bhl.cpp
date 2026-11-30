@@ -22,7 +22,9 @@
 //!     (default flux_radii, capped by volume_integral_rmax), active cells only.
 //!     Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on gas),
 //!     Nw_i = int rho*x_i/|x|^3 d^3x (Newtonian force on hole),
-//!     T^t_i = int sqrt(-g) T^t_i d^3x.
+//!     dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, the initial
+//!     state re-evaluated cell by cell on the current mesh.
+//!     Labels must fit history.cpp's 10-character header field.
 //! Angular sampling: flux_nlev (default 5); interpolation: flux_ninterp
 //! (default 2*nghost). All radii are Boyer-Lindquist radii r_BL. Surfaces of
 //! constant r_BL are spheroids of radius rs = r_BL - r_shift built like
@@ -72,7 +74,7 @@ template <> struct reduction_identity<array_sum::array_type<Real, 9>> {
 namespace {
 
 struct BhlParameters {
-  Real rho_inf, eint_inf, uu_inf;
+  Real rho_inf, eint_inf, uu_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
   // +1 (-1) if the mesh covers x_d >= 0 (<= 0) with a reflecting face at x_d =
@@ -142,6 +144,30 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
       ucov[i] += glower[i][j] * u[j];
   }
 }
+
+// Initial-data velocity of an active, non-excised cell: u^i = (uu_inf, 0, 0)
+// for r_BL >= wind_rmin and u^i = 0 inside, u^t from normalization, then
+// uu^i = u^i + alpha^2 u^t g^{ti}. Returns false with uu^i = 0 where g_tt >= 0
+// (ergoregion: no unique future-directed u^t) or alpha*u^t > gamma_max; the
+// initial density there is dfloor instead of rho_inf.
+KOKKOS_INLINE_FUNCTION
+bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
+                     const Real r_bl, const Real wind_rmin, const Real uu_inf,
+                     const Real gamma_max, Real uu[3]) {
+  const Real ux = (r_bl >= wind_rmin) ? uu_inf : 0.0;
+  const Real a = glower[0][0], b = 2.0 * glower[0][1] * ux,
+             c = glower[1][1] * SQR(ux) + 1.0;
+  const Real alpha2 = -1.0 / gupper[0][0];
+  const Real ut =
+      (a < 0.0) ? (b + sqrt(SQR(b) - 4.0 * a * c)) / (-2.0 * a) : 0.0;
+  uu[0] = uu[1] = uu[2] = 0.0;
+  if (!(a < 0.0 && sqrt(alpha2) * ut <= gamma_max))
+    return false;
+  uu[0] = ux;
+  for (int d = 0; d < 3; ++d)
+    uu[d] += alpha2 * ut * gupper[0][d + 1];
+  return true;
+}
 } // namespace
 
 //----------------------------------------------------------------------------------------
@@ -185,6 +211,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
   bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  // Also needed on restarts, by the volume history's initial-data subtraction.
+  bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
   user_hist_func = BhlHistory;
 
@@ -294,13 +322,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const auto excision = pmbp->pcoord->excision_floor;
   const auto size = pmbp->pmb->mb_size;
   const Real spin = coord.bh_spin;
-  // Uniform 4-velocity u^i = (uu_inf, 0, 0) for r_BL >= wind_rmin and u^i = 0
-  // inside; u^t from normalization, then uu^i = u^i + alpha^2 u^t g^{ti}.
-  // Where g_tt >= 0 (ergoregion: no unique future-directed u^t) or
-  // alpha*u^t > gamma_max, leave uu^i = 0 and set the density to dfloor.
+  // Uniform wind outside wind_rmin; see InitialVelocity for the fallback.
   const Real dfloor = eos.dfloor;
   const Real gamma_max = eos.gamma_max;
-  const Real wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
+  const Real wind_rmin = bhl.wind_rmin;
   const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
   const int nkji = nx3 * nx2 * nx1, nji = nx2 * nx1;
   int nfallback = 0;
@@ -325,19 +350,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                                      size.d_view(m).x3max);
           Real glower[4][4], gupper[4][4];
           ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
-          const Real ux =
-              (BoyerLindquistRadius(x, y, z, false, spin) >= wind_rmin)
-              ? uu_inf : 0.0;
-          const Real a = glower[0][0], b = 2.0 * glower[0][1] * ux,
-                     c = glower[1][1] * SQR(ux) + 1.0;
-          const Real alpha2 = -1.0 / gupper[0][0];
-          const Real ut = (a < 0.0)
-              ? (b + sqrt(SQR(b) - 4.0 * a * c)) / (-2.0 * a) : 0.0;
-          if (a < 0.0 && sqrt(alpha2) * ut <= gamma_max) {
-            uu[0] = ux;
-            for (int d = 0; d < 3; ++d)
-              uu[d] += alpha2 * ut * gupper[0][d + 1];
-          } else {
+          if (!InitialVelocity(glower, gupper,
+                               BoyerLindquistRadius(x, y, z, false, spin),
+                               wind_rmin, uu_inf, gamma_max, uu)) {
             w0(m, IDN, k, j, i) = dfloor;
             ++nfb;
           }
@@ -355,8 +370,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   if (global_variable::my_rank == 0) {
     std::cout << "GR BHL init: " << nfallback
               << " active cells with g_tt >= 0 or Lorentz factor > gamma_max"
-              << " get uu^i = 0 and rho = dfloor"
-              << std::endl;
+              << " get uu^i = 0 and rho = dfloor" << std::endl;
   }
   pmbp->phydro->peos->PrimToCons(w0, pmbp->phydro->u0, is, indcs.ie, js,
                                  indcs.je, ks, indcs.ke);
@@ -580,8 +594,8 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
-// Integrate GR forces, Newtonian force estimates, and momentum over one radial
-// mask.
+// Integrate GR forces, Newtonian force estimates, and momentum relative to the
+// initial data over one radial mask.
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
   const auto indcs = pm->mb_indcs;
@@ -589,9 +603,13 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = pm->pmb_pack->phydro->peos->eos_data.gamma;
   const auto w0 = pm->pmb_pack->phydro->w0;
+  const Real dfloor = pm->pmb_pack->phydro->peos->eos_data.dfloor;
+  const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
+  const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
+             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
   pdata->nhist = 9;
-  const char *labels[] = {"Gr_x", "Gr_y",  "Gr_z",  "Nw_x", "Nw_y",
-                          "Nw_z", "T^t_x", "T^t_y", "T^t_z"};
+  const char *labels[] = {"Gr_x", "Gr_y",   "Gr_z",   "Nw_x",  "Nw_y",
+                          "Nw_z", "dT^t_x", "dT^t_y", "dT^t_z"};
   for (int n = 0; n < pdata->nhist; ++n)
     pdata->label[n] = labels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
@@ -636,6 +654,14 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
         const Real rad2 = SQR(x) + SQR(y) + SQR(z);
         const Real pos[3] = {x, y, z};
+        // Initial-data state of this cell (never excised: r_BL > horizon).
+        Real uu_bg[3], u_bg[4], ucov_bg[4];
+        const Real rho_bg = InitialVelocity(glower, gupper, r_bl, wind_rmin,
+                                            uu_inf, gamma_max, uu_bg)
+                                ? rho_inf
+                                : dfloor;
+        FourVelocity(glower, gupper, uu_bg, u_bg, ucov_bg);
+        const Real enthalpy_bg = rho_bg + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
           Real source = 0.0;
           // Contract the symmetric stress tensor with the metric derivative.
@@ -650,8 +676,9 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
           }
           accum.the_array[d] += vol * sqrt_mg * source;
           accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
-          accum.the_array[6 + d] +=
-              vol * sqrt_mg * enthalpy * u[0] * ucov[d + 1];
+          accum.the_array[6 + d] += vol * sqrt_mg *
+                                    (enthalpy * u[0] * ucov[d + 1] -
+                                     enthalpy_bg * u_bg[0] * ucov_bg[d + 1]);
         }
       },
       sum);
