@@ -13,11 +13,11 @@
 //! with GM = <hydro_srcterms>/point_particle_gm (default 1). With the gravity
 //! switch off (or no <hydro_srcterms> block), GM = 0 and the flow is purely
 //! hydrodynamic around the mask. The singular center is replaced by the
-//! spherical inner mask (<sphere_mask>); bc=reflecting and bc=spherical_wind are
-//! allowed. The mask is a boundary condition, not a sink, so the net inward mass
-//! flow is measured as minus the outward mass flux through a sphere outside the
-//! mask radius. With an injected wind, this is the net flow, not the gross inflow
-//! rate.
+//! spherical inner mask (<sphere_mask>); bc=reflecting and bc=spherical_wind
+//! are allowed. The mask is a boundary condition, not a sink, so the net inward
+//! mass flow is measured as minus the outward mass flux through a sphere
+//! outside the mask radius. With an injected wind, this is the net flow, not
+//! the gross inflow rate.
 //!
 //! The initial state is the uniform wind, evolved until the wake settles. The
 //! upstream state is set by <problem>/v_inf (flow speed) and <problem>/a_inf
@@ -45,8 +45,8 @@
 //!   <basename>.user.vol<n>.hst   integrals over r_mask <= r < volume_radii[n]
 //!   <basename>.user.domain.hst   integrals outside the mask (domain_hist=true)
 //! See SphericalFluxHistory and VolumeHistory for the columns, and
-//! SphericalFluxHistory for how close a flux sphere may be to the mask. On a mesh
-//! covering x2 >= 0 and/or x3 >= 0 behind reflecting faces at 0, all are
+//! SphericalFluxHistory for how close a flux sphere may be to the mask. On a
+//! mesh covering x2 >= 0 and/or x3 >= 0 behind reflecting faces at 0, all are
 //! full-domain values; the second header line records the mirror factor.
 //!
 //! References: Hoyle & Lyttleton 1939, PCPS, 35, 405; Bondi & Hoyle 1944,
@@ -63,7 +63,6 @@
 #include <vector>
 
 #include "athena.hpp"
-#include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/eos.hpp"
 #include "globals.hpp"
@@ -111,9 +110,9 @@ int HistorySymmetryFactor() {
 struct HistoryFile {
   enum class Kind { flux, volume, domain };
   Kind kind;
-  std::string tag;  // written to <basename>.user.<tag>.hst
-  int grid;         // flux: index into ProblemGenerator::spherical_grids
-  Real rout;        // volume: outer radius; the inner one is the mask radius
+  std::string tag; // written to <basename>.user.<tag>.hst
+  int grid;        // flux: index into ProblemGenerator::spherical_grids
+  Real rout;       // volume: outer radius; the inner one is the mask radius
 };
 std::vector<HistoryFile> history_files;
 
@@ -132,17 +131,25 @@ enum CellIntegral {
   kScalarGravityForceX1,
   kAmbientDragX1,
   kOutflowDragX1,
+  kAmbientKineticEnergy,
+  kWindKineticEnergy,
+  kAmbientInternalEnergy,
+  kWindInternalEnergy,
   kNumCellIntegrals
 };
 
 struct CellIntegralColumn {
   const char *label;
-  bool needs_scalar;  // column omitted without a passive scalar
+  bool needs_scalar; // column omitted without a passive scalar
+  bool needs_ideal = false;
 };
 constexpr CellIntegralColumn kCellIntegralColumns[kNumCellIntegrals] = {
-    {"mass", false},       {"dM", false},         {"scal-0", true},
-    {"vol_s", true},       {"dPx", false},        {"fgrav1", false},
-    {"fgrav1_s", true},    {"DF_ambient", true},  {"DF_outflow", true}};
+    {"mass", false},         {"dM", false},        {"scal-0", true},
+    {"vol_s", true},         {"dPx", false},       {"fgrav1", false},
+    {"fgrav1_s", true},      {"DF_ambient", true}, {"DF_outflow", true},
+    {"dKE_amb", true},       {"dKE_wind", true},   {"dIE_amb", true, true},
+    {"dIE_wind", true, true}};
+// HistoryOutput prints at most 10 characters of each label.
 static_assert(kNumCellIntegrals <= NHISTORY_VARIABLES,
               "too many volume history columns");
 
@@ -152,12 +159,12 @@ static_assert(kNumCellIntegrals <= NHISTORY_VARIABLES,
   std::exit(EXIT_FAILURE);
 }
 
-// Replace <block>/name, already read into field, by value (derived from source):
-// in field and in the stored parameters, so that parameter dumps and restart
-// files record the value actually used. Rank 0 prints a notice if the value read
-// differs.
-// SetReal keeps 6 significant digits, so a restart reads back a value within
-// ~5e-6 of the one computed here: the notice tolerance must be looser than that.
+// Replace <block>/name, already read into field, by value (derived from
+// source): in field and in the stored parameters, so that parameter dumps and
+// restart files record the value actually used. Rank 0 prints a notice if the
+// value read differs. SetReal keeps 6 significant digits, so a restart reads
+// back a value within ~5e-6 of the one computed here: the notice tolerance must
+// be looser than that.
 void ReplaceParameter(ParameterInput *pin, const std::string &block,
                       const std::string &name, const std::string &source,
                       const Real value, Real &field) {
@@ -262,11 +269,14 @@ void FixedWindBoundary(Mesh *pm) {
 //----------------------------------------------------------------------------------------
 //! \fn void SphericalFluxHistory()
 //! \brief User history: net outward fluxes through the sphere grid centered on
-//! the point mass (so accretion appears as a negative mass flux). Columns:
-//! mass flux \oint dens v.rhat dA and the three components of the momentum flux
-//! \oint (dens v_i v.rhat + pres rhat_i) dA, pressure included; with a passive
-//! scalar, also the scalar mass flux \oint dens s v.rhat dA. Called once per
-//! <problem>/flux_radii entry; each gets its own history file,
+//! the point mass. With vr = v.rhat, the columns are:
+//!   mflux    = \oint dens vr dA
+//!   sflux    = \oint dens s vr dA (passive scalar only)
+//!   pflux<i> = \oint (dens v_i vr + pres rhat_i) dA, i = 1, 2, 3
+//!   keflux   = \oint (1/2) dens |v|^2 vr dA
+//!   eintflux = \oint eint vr dA (ideal gas only)
+//! eintflux is advected internal energy, excluding pressure work.
+//! Called once per <problem>/flux_radii entry; each gets its own history file,
 //! <basename>.user.flux<n>.hst, n = 0, 1, ... in flux_radii order. If the mesh
 //! covers only half (or a quarter) of the domain behind reflecting faces at
 //! x2 = 0 and/or x3 = 0, the part of the sphere outside the mesh is sampled at
@@ -275,29 +285,36 @@ void FixedWindBoundary(Mesh *pm) {
 //! The primitives are interpolated with SphericalGrid's Lagrange stencil, which
 //! reaches flux_ninterp/2 cells inward along each axis, i.e. up to about
 //! (flux_ninterp/2)*sqrt(3)*dx toward the origin. A sphere closer than that to
-//! the mask surface reads masked cells. With the default flux_ninterp = 2*nghost
-//! = 6 the polynomial also rings across the mask surface and across shocks, with
-//! alternating sign; flux_ninterp = 2 (trilinear) is monotone.
+//! the mask surface reads masked cells. With the default flux_ninterp =
+//! 2*nghost = 6 the polynomial also rings across the mask surface and across
+//! shocks, with alternating sign; flux_ninterp = 2 (trilinear) is monotone.
 
 void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, SphericalGrid *grid) {
   auto *phydro = pm->pmb_pack->phydro;
-  auto &eos = phydro->peos->eos_data;
+  const auto &eos = phydro->peos->eos_data;
   const int nhydro = phydro->nhydro;
   const int nscalars = phydro->nscalars;
 
-  pdata->nhist = 4 + nscalars;
   pdata->label[0] = "mflux";
-  pdata->label[1] = "pflux1";
-  pdata->label[2] = "pflux2";
-  pdata->label[3] = "pflux3";
   if (nscalars > 0)
-    pdata->label[4] = "sflux";
+    pdata->label[1] = "sflux";
+  const int pflux_index = 1 + nscalars;
+  pdata->label[pflux_index] = "pflux1";
+  pdata->label[pflux_index + 1] = "pflux2";
+  pdata->label[pflux_index + 2] = "pflux3";
+  pdata->nhist = pflux_index + 3;
+  const int ke_index = pdata->nhist;
+  pdata->label[pdata->nhist++] = "keflux";
+  const int eint_index = pdata->nhist;
+  if (eos.is_ideal)
+    pdata->label[pdata->nhist++] = "eintflux";
 
   // Each rank interpolates onto the angles it owns and zeros the rest; the
   // history output then sums over ranks.
   grid->InterpolateToSphere(nhydro + nscalars, phydro->w0);
   const Real r = grid->radius;
-  Real flux[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+  auto &flux = pdata->hdata;
+  std::fill_n(flux, NHISTORY_VARIABLES, 0.0);
   for (int n = 0; n < grid->nangles; ++n) {
     const Real theta = grid->polar_pos.h_view(n, 0);
     const Real phi = grid->polar_pos.h_view(n, 1);
@@ -313,23 +330,23 @@ void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, SphericalGrid *grid) {
       if (symmetry_fold[d] * rhat[d] < 0.0)
         vel[d] = -vel[d];
     }
-    const Real pres = eos.is_ideal
-                          ? (eos.gamma - 1.0) * grid->interp_vals.h_view(n, IEN)
-                          : dens * SQR(eos.iso_cs);
+    const Real eint = eos.is_ideal ? grid->interp_vals.h_view(n, IEN) : 0.0;
+    const Real pres =
+        eos.is_ideal ? eos.IdealGasPressure(eint) : dens * SQR(eos.iso_cs);
     const Real vr = vel[0] * rhat[0] + vel[1] * rhat[1] + vel[2] * rhat[2];
     const Real dA = SQR(r) * grid->solid_angles.h_view(n);
-    flux[0] += dens * vr * dA;
-    for (int d = 0; d < 3; ++d) {
-      flux[1 + d] += (dens * vel[d] * vr + pres * rhat[d]) * dA;
-    }
+    const Real dm_dt = dens * vr * dA;
+    flux[0] += dm_dt;
     if (nscalars > 0)
-      flux[4] += dens * grid->interp_vals.h_view(n, nhydro) * vr * dA;
+      flux[1] += dens * grid->interp_vals.h_view(n, nhydro) * vr * dA;
+    for (int d = 0; d < 3; ++d) {
+      flux[pflux_index + d] += (dens * vel[d] * vr + pres * rhat[d]) * dA;
+    }
+    const Real v2 = SQR(vel[0]) + SQR(vel[1]) + SQR(vel[2]);
+    flux[ke_index] += 0.5 * v2 * dm_dt;
+    if (eos.is_ideal)
+      flux[eint_index] += eint * vr * dA;
   }
-  for (int n = 0; n < pdata->nhist; ++n)
-    pdata->hdata[n] = flux[n];
-
-  for (int n = pdata->nhist; n < NHISTORY_VARIABLES; ++n)
-    pdata->hdata[n] = 0.0;
 }
 
 //----------------------------------------------------------------------------------------
@@ -342,11 +359,11 @@ void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, SphericalGrid *grid) {
 //!
 //! The force is that of the gas on the point mass, per unit GM (the integrals
 //! do not include GM, so they stay defined for GM = 0). The histories use
-//! rin = sphere_mask_radius, which with gravity on is >= gravity_softening_length,
-//! where the kernel is Newtonian.
-//! Only active cells inside the mesh are integrated. Cell centers determine
-//! shell membership, so spherical boundaries are resolved to the cell scale.
-//! Both volume and domain histories exclude mask cells.
+//! rin = sphere_mask_radius, which with gravity on is >=
+//! gravity_softening_length, where the kernel is Newtonian. Only active cells
+//! inside the mesh are integrated. Cell centers determine shell membership, so
+//! spherical boundaries are resolved to the cell scale. Both volume and domain
+//! histories exclude mask cells.
 //!
 //! These are sums on this MPI rank; HistoryOutput sums them across ranks.
 //! Mirror symmetry scales each integral by HistorySymmetryFactor(), which is
@@ -358,6 +375,7 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
   auto &u0 = phydro->u0;
   const int nhydro = phydro->nhydro;
   const bool has_scalar = phydro->nscalars > 0;
+  const bool is_ideal = phydro->peos->eos_data.is_ideal;
   auto &size = pm->pmb_pack->pmb->mb_size;
   auto &indcs = pm->mb_indcs;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
@@ -365,8 +383,14 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
   const int nkji = nx3 * nx2 * nx1;
   const int nji = nx2 * nx1;
   const int nmkji = pm->pmb_pack->nmb_thispack * nkji;
+  const auto &msize = pm->mesh_size;
+  const Real mx1min = msize.x1min, mx1max = msize.x1max;
+  const Real mx2min = msize.x2min, mx2max = msize.x2max;
+  const Real mx3min = msize.x3min, mx3max = msize.x3max;
   const Real mom1_inf = wind_tunnel.cons_mom1;
   const Real dens_inf = wind_tunnel.dens_inf;
+  const Real ekin_inf = 0.5 * wind_tunnel.cons_mom1 * wind_tunnel.v_inf;
+  const Real eint_inf = wind_tunnel.eint_inf;
 
   array_sum::GlobalSum sum_this_rank;
   Kokkos::parallel_reduce(
@@ -376,28 +400,31 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
         int k = (idx - m * nkji) / nji;
         int j = (idx - m * nkji - k * nji) / nx1;
         int i = idx - m * nkji - k * nji - j * nx1;
+        // Same cell centers and radius expression as the sphere mask, so
+        // r >= rin with rin = sphere_mask_radius selects exactly the unmasked
+        // cells.
+        const auto &sz = size.d_view(m);
         const Real x1 =
-            CellCenterX(i, nx1, size.d_view(m).x1min, size.d_view(m).x1max);
+            hydro::SphereMaskCellCenter(i, 0, sz.x1min, sz.dx1, mx1min, mx1max);
         const Real x2 =
-            CellCenterX(j, nx2, size.d_view(m).x2min, size.d_view(m).x2max);
+            hydro::SphereMaskCellCenter(j, 0, sz.x2min, sz.dx2, mx2min, mx2max);
         const Real x3 =
-            CellCenterX(k, nx3, size.d_view(m).x3min, size.d_view(m).x3max);
-        const Real r2 = SQR(x1) + SQR(x2) + SQR(x3);
+            hydro::SphereMaskCellCenter(k, 0, sz.x3min, sz.dx3, mx3min, mx3max);
+        const Real r2 = x1 * x1 + x2 * x2 + x3 * x3;
         const Real r = sqrt(r2);
         if (r >= rin && r < rout) {
-          const Real vol =
-              size.d_view(m).dx1 * size.d_view(m).dx2 * size.d_view(m).dx3;
+          const Real vol = sz.dx1 * sz.dx2 * sz.dx3;
           const Real dens = u0(m, IDN, k + ks, j + js, i + is);
           const Real dm = vol * dens;
           sum.the_array[kMass] += dm;
           sum.the_array[kMassExcess] += vol * (dens - dens_inf);
           sum.the_array[kGravityForceX1] += (dm / (r2 * r)) * x1;
-          const Real dpx =
-              vol * (u0(m, IM1, k + ks, j + js, i + is) - mom1_inf);
-          sum.the_array[kMomentumExcessX1] += dpx;
+          const Real mom1 = u0(m, IM1, k + ks, j + js, i + is);
+          sum.the_array[kMomentumExcessX1] += vol * (mom1 - mom1_inf);
           if (has_scalar) {
             const Real scalar_dens = u0(m, nhydro, k + ks, j + js, i + is);
             const Real s = scalar_dens / dens;
+            const Real ambient = 1.0 - s;
             const Real scalar_dm = vol * scalar_dens;
             sum.the_array[kScalarMass] += scalar_dm;
             sum.the_array[kScalarVolume] += vol * s;
@@ -405,7 +432,20 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
             sum.the_array[kOutflowDragX1] +=
                 vol * s * (dens - dens_inf) * x1 / (r2 * r);
             sum.the_array[kAmbientDragX1] +=
-                vol * (1.0 - s) * (dens - dens_inf) * x1 / (r2 * r);
+                vol * ambient * (dens - dens_inf) * x1 / (r2 * r);
+
+            const Real mom2 = u0(m, IM2, k + ks, j + js, i + is);
+            const Real mom3 = u0(m, IM3, k + ks, j + js, i + is);
+            const Real ekin = 0.5 * (SQR(mom1) + SQR(mom2) + SQR(mom3)) / dens;
+            const Real ke = vol * (ekin - ekin_inf);
+            sum.the_array[kAmbientKineticEnergy] += ambient * ke;
+            sum.the_array[kWindKineticEnergy] += s * ke;
+            if (is_ideal) {
+              const Real ie =
+                  vol * (u0(m, IEN, k + ks, j + js, i + is) - ekin - eint_inf);
+              sum.the_array[kAmbientInternalEnergy] += ambient * ie;
+              sum.the_array[kWindInternalEnergy] += s * ie;
+            }
           }
         }
       },
@@ -434,7 +474,8 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
 //!                Integrand: total gas mass density.
 //!
 //!   dM         = \int (dens - dens_inf) dV
-//!                Integrand: mass density excess over the initial upstream state.
+//!                Integrand: mass density excess over the initial upstream
+//!                state.
 //!
 //!   scal-0     = \int dens s dV
 //!                Integrand: mass density of tracer-tagged outflow material.
@@ -461,21 +502,37 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
 //!                Integrand: density excess over upstream, weighted by the
 //!                outflow fraction s, times the x1 force kernel.
 //!
-//! DF_ambient + DF_outflow = \int (dens - dens_inf) x1/r^3 dV.
+//!   dKE_amb, dKE_wind = \int (1-s) (ekin - ekin_inf) dV,
+//!                       \int s (ekin - ekin_inf) dV
+//!                Kinetic energy density ekin = (mom1^2 + mom2^2 + mom3^2)/(2
+//!                dens) minus its upstream value ekin_inf = dens_inf v_inf^2/2.
+//!
+//!   dIE_amb, dIE_wind = \int (1-s) (eint - eint_inf) dV,
+//!                       \int s (eint - eint_inf) dV
+//!                Internal energy density eint = conserved energy density -
+//!                ekin, minus its upstream value eint_inf. These columns are
+//!                available for the ideal-gas EOS.
+//!
+//! DF_ambient + DF_outflow = \int (dens - dens_inf) x1/r^3 dV, and likewise
+//! the energy pairs sum to the total excess over the uniform initial state.
 //! Scalar-dependent columns are omitted without a passive scalar.
 //! Mass and momentum can change through fluxes across the domain and mask
 //! boundaries. dPx is a momentum difference, not a time derivative.
 
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const Real rout) {
-  const bool has_scalar = pm->pmb_pack->phydro->nscalars > 0;
+  const auto *phydro = pm->pmb_pack->phydro;
+  const bool has_scalar = phydro->nscalars > 0;
+  const bool is_ideal = phydro->peos->eos_data.is_ideal;
   Real sums[kNumCellIntegrals];
-  CellSums(pm, pm->pmb_pack->phydro->sphere_mask_radius, rout, sums);
+  CellSums(pm, phydro->sphere_mask_radius, rout, sums);
 
   pdata->nhist = 0;
   for (int n = 0; n < kNumCellIntegrals; ++n) {
-    if (kCellIntegralColumns[n].needs_scalar && !has_scalar)
+    const auto &column = kCellIntegralColumns[n];
+    if ((column.needs_scalar && !has_scalar) ||
+        (column.needs_ideal && !is_ideal))
       continue;
-    pdata->label[pdata->nhist] = kCellIntegralColumns[n].label;
+    pdata->label[pdata->nhist] = column.label;
     pdata->hdata[pdata->nhist++] = sums[n];
   }
 
@@ -497,21 +554,23 @@ void BHLUserHistory(HistoryData *pdata, Mesh *pm) {
   pdata->symmetry_factor = HistorySymmetryFactor();
   pdata->header_params.clear();
   switch (file.kind) {
-    case HistoryFile::Kind::flux: {
-      SphericalGrid *grid = pm->pgen->spherical_grids[file.grid].get();
-      pdata->header_params.emplace_back("radius", grid->radius);
-      SphericalFluxHistory(pdata, pm, grid);
-      break;
-    }
-    case HistoryFile::Kind::volume:
-      pdata->header_params.emplace_back("rin",
-                                        pm->pmb_pack->phydro->sphere_mask_radius);
-      pdata->header_params.emplace_back("rout", file.rout);
-      VolumeHistory(pdata, pm, file.rout);
-      break;
-    case HistoryFile::Kind::domain:
-      VolumeHistory(pdata, pm, std::numeric_limits<Real>::max());
-      break;
+  case HistoryFile::Kind::flux: {
+    SphericalGrid *grid = pm->pgen->spherical_grids[file.grid].get();
+    pdata->header_params.emplace_back("radius", grid->radius);
+    SphericalFluxHistory(pdata, pm, grid);
+    break;
+  }
+  case HistoryFile::Kind::volume:
+    pdata->header_params.emplace_back("rin",
+                                      pm->pmb_pack->phydro->sphere_mask_radius);
+    pdata->header_params.emplace_back("rout", file.rout);
+    VolumeHistory(pdata, pm, file.rout);
+    break;
+  case HistoryFile::Kind::domain:
+    pdata->header_params.emplace_back("rin",
+                                      pm->pmb_pack->phydro->sphere_mask_radius);
+    VolumeHistory(pdata, pm, std::numeric_limits<Real>::max());
+    break;
   }
 }
 
@@ -590,16 +649,16 @@ void PrintSetup(hydro::Hydro *phydro,
     for (const HistoryFile &file : history_files) {
       std::cout << "- " << file.tag << ": ";
       switch (file.kind) {
-        case HistoryFile::Kind::flux:
-          std::cout << "r = " << grids[file.grid]->radius << " ("
-                    << grids[file.grid]->ninterp << "-point interpolation)";
-          break;
-        case HistoryFile::Kind::volume:
-          std::cout << phydro->sphere_mask_radius << " <= r < " << file.rout;
-          break;
-        case HistoryFile::Kind::domain:
-          std::cout << "outside the mask";
-          break;
+      case HistoryFile::Kind::flux:
+        std::cout << "r = " << grids[file.grid]->radius << " ("
+                  << grids[file.grid]->ninterp << "-point interpolation)";
+        break;
+      case HistoryFile::Kind::volume:
+        std::cout << phydro->sphere_mask_radius << " <= r < " << file.rout;
+        break;
+      case HistoryFile::Kind::domain:
+        std::cout << "outside the mask";
+        break;
       }
       std::cout << std::endl;
     }
@@ -668,10 +727,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       2.0 * wind_tunnel.gm / (SQR(wind_tunnel.v_inf) + SQR(wind_tunnel.a_inf));
   // eint_inf = p_inf/(gamma-1), with p_inf = dens_inf a_inf^2/gamma for the
   // adiabatic sound speed a_inf.
-  wind_tunnel.eint_inf =
-      wind_tunnel.is_ideal ? wind_tunnel.dens_inf * SQR(wind_tunnel.a_inf) /
-                                 (eos.gamma * (eos.gamma - 1.0))
-                           : 0.0;
+  wind_tunnel.eint_inf = wind_tunnel.is_ideal
+                             ? wind_tunnel.dens_inf * SQR(wind_tunnel.a_inf) /
+                                   (eos.gamma * (eos.gamma - 1.0))
+                             : 0.0;
   wind_tunnel.cons_mom1 = wind_tunnel.dens_inf * wind_tunnel.v_inf;
   wind_tunnel.cons_etot = wind_tunnel.eint_inf +
                           0.5 * wind_tunnel.dens_inf * SQR(wind_tunnel.v_inf);
@@ -717,17 +776,19 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     }
     // A transverse face at x2 = 0 or x3 = 0 with a reflecting BC is a symmetry
     // plane: the integrals cover the full domain by mirroring (see
-    // SphericalFluxHistory). A flux sphere must otherwise fit inside the mesh.
+    // SphericalFluxHistory). Flux and volume spheres must otherwise fit inside
+    // the mesh.
     auto &msize = pmy_mesh_->mesh_size;
     const Real lo[3] = {msize.x1min, msize.x2min, msize.x3min};
     const Real hi[3] = {msize.x1max, msize.x2max, msize.x3max};
     Real extent = std::numeric_limits<Real>::max();
     for (int d = 0; d < 3; ++d) {
-      const bool transverse = (d > 0);  // see symmetry_fold
+      const bool transverse = (d > 0); // see symmetry_fold
       const bool fold_lo = transverse && lo[d] == 0.0 &&
                            pmy_mesh_->mesh_bcs[2 * d] == BoundaryFlag::reflect;
-      const bool fold_hi = transverse && hi[d] == 0.0 &&
-                           pmy_mesh_->mesh_bcs[2 * d + 1] == BoundaryFlag::reflect;
+      const bool fold_hi =
+          transverse && hi[d] == 0.0 &&
+          pmy_mesh_->mesh_bcs[2 * d + 1] == BoundaryFlag::reflect;
       symmetry_fold[d] = fold_lo ? 1 : (fold_hi ? -1 : 0);
       if (!fold_lo)
         extent = std::min(extent, -lo[d]);
@@ -749,27 +810,30 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       for (std::size_t n = 0; n < flux_radii.size(); ++n) {
         if (!(flux_radii[n] > phydro->sphere_mask_radius &&
               flux_radii[n] < extent)) {
-          Fatal("each <problem>/flux_radii entry must lie between the mask "
-                "radius and the distance from the origin to the nearest domain "
-                "boundary (only a reflecting face at x2 = 0 or x3 = 0 counts as "
-                "a symmetry plane)");
+          Fatal(
+              "each <problem>/flux_radii entry must lie between the mask "
+              "radius and the distance from the origin to the nearest domain "
+              "boundary (only a reflecting face at x2 = 0 or x3 = 0 counts as "
+              "a symmetry plane)");
         }
         spherical_grids.push_back(std::make_unique<SphericalGrid>(
             pmbp, flux_nlev, flux_radii[n], flux_ninterp));
         spherical_grids.back()->FoldInterpolationCoordinates(symmetry_fold);
-        history_files.push_back({HistoryFile::Kind::flux,
-                                 "flux" + std::to_string(n),
-                                 static_cast<int>(spherical_grids.size()) - 1,
-                                 0.0});
+        history_files.push_back(
+            {HistoryFile::Kind::flux, "flux" + std::to_string(n),
+             static_cast<int>(spherical_grids.size()) - 1, 0.0});
       }
     }
 
     if (has_volume) {
       const std::vector<Real> volume_radii = ParseRadii(pin, "volume_radii");
       for (std::size_t n = 0; n < volume_radii.size(); ++n) {
-        if (!(volume_radii[n] > phydro->sphere_mask_radius)) {
-          Fatal("each <problem>/volume_radii entry must exceed "
-                "<sphere_mask>/radius");
+        if (!(volume_radii[n] > phydro->sphere_mask_radius &&
+              volume_radii[n] <= extent)) {
+          Fatal("each <problem>/volume_radii entry must exceed the mask radius "
+                "and be at most the distance from the origin to the nearest "
+                "domain boundary (only a reflecting face at x2 = 0 or x3 = 0 "
+                "counts as a symmetry plane)");
         }
         history_files.push_back({HistoryFile::Kind::volume,
                                  "vol" + std::to_string(n), -1,
