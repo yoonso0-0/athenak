@@ -9,10 +9,39 @@
 //! Cartesian harmonic (-DCARTESIAN_HARMONIC=ON), or harmonic-sliced
 //! Cartesian KS (-DHARMONIC_SLICED_KS=ON).
 //!
-//! <problem> parameters rho_inf, v_inf, cs_inf (relativistic sound speed) set
-//! the initial state and the outer_x1 ghost cells: rho = rho_inf and
-//! uu^x = -v_inf/sqrt(1-v_inf^2), where uu^i = u^i + beta^i*u^t. Other faces
-//! use primitive diode outflow. Passive scalars are zero.
+//! Wind and the meaning of v_inf
+//! -----------------------------
+//! <problem> parameters rho_inf, v_inf, and cs_inf (relativistic sound speed)
+//! set the wind. v_inf is the wind speed relative to the hole at infinity.
+//! The initial data prescribe the coordinate components of the 4-velocity,
+//!   u^i = dx^i/dtau = (uu_inf, 0, 0),  uu_inf = -v_inf/sqrt(1 - v_inf^2),
+//! uniform for r_BL >= wind_rmin (u^i = 0 inside), with u^t from
+//! u^mu u_mu = -1, rho = rho_inf, eint from cs_inf, and passive scalars zero
+//! (see InitialVelocity()). Far from the hole the metric is flat, so
+//! u^t -> 1/sqrt(1 - v_inf^2) and dx/dt = u^x/u^t -> -v_inf. At finite r the
+//! coordinate speed and the speed seen by local observers differ from v_inf at
+//! O(M/r); v_inf is exact only as r -> infinity.
+//!
+//! Why u^i and not AthenaK's primitive uu^i = u^i + alpha^2 u^t g^{ti}, the
+//! velocity seen by the normal observers of the t = const slices:
+//! - u^i does not depend on the time slicing. Changing t at fixed x^i leaves
+//!   dx^i/dtau unchanged, so KS and harmonic-sliced KS, which share the KS
+//!   spatial coordinates, get the same physical wind cell by cell.
+//! - uu^i does depend on the slicing. In KS, g^{ti} = O(M/r) and on the x axis
+//!   (a = 0) uu^x - u^x = (2M/r) u^t/(1 + 2M/r), an offset independent of
+//!   v_inf. At x = 32 that is about 0.06, against |uu_inf| = 0.204 for
+//!   v_inf = 0.2. In both harmonic charts g^{ti} = O(M^2/r^2), so there the
+//!   two choices nearly coincide.
+//! - The Cartesian harmonic chart has different spatial coordinates
+//!   (spheroidal radius r_BL - M instead of r_BL), so its uniform u^i is the
+//!   same physical wind as the KS one only up to O(M/r) at finite r, and
+//!   exactly at infinity.
+//!
+//! Boundaries: the outer_x1 ghost cells hold this initial state evaluated at
+//! the ghost cell centers, with the same wind_rmin and fallback rules, so
+//! the inflow continues the initial data in every chart. Other faces use
+//! primitive diode outflow: copy the adjacent active state and clip inflowing
+//! normal velocity.
 //!
 //! History (user_hist=true, 3D), one file per tag:
 //!   flux0, flux1, ...: horizon, then flux_radii (default "12, 24").
@@ -145,11 +174,12 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
   }
 }
 
-// Initial-data velocity of an active, non-excised cell: u^i = (uu_inf, 0, 0)
-// for r_BL >= wind_rmin and u^i = 0 inside, u^t from normalization, then
-// uu^i = u^i + alpha^2 u^t g^{ti}. Returns false with uu^i = 0 where g_tt >= 0
-// (ergoregion: no unique future-directed u^t) or alpha*u^t > gamma_max; the
-// initial density there is dfloor instead of rho_inf.
+// Initial-data velocity of an active or upstream-ghost cell, as defined in
+// the file header: the coordinate 4-velocity u^i = (uu_inf, 0, 0) for
+// r_BL >= wind_rmin and u^i = 0 inside, u^t from normalization, converted to
+// the primitive uu^i = u^i + alpha^2 u^t g^{ti}. Returns false with uu^i = 0
+// where g_tt >= 0 (ergoregion: no unique future-directed u^t) or
+// alpha*u^t > gamma_max; the density there is dfloor instead of rho_inf.
 KOKKOS_INLINE_FUNCTION
 bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
                      const Real r_bl, const Real wind_rmin, const Real uu_inf,
@@ -210,6 +240,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Fatal("Require rho_inf > 0, 0 <= v_inf < 1, and 0 < cs_inf^2 < gamma-1.");
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
+  // Coordinate u^x of the wind, not the primitive uu^x (see the file header).
   bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
   // Also needed on restarts, by the volume history's initial-data subtraction.
   bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
@@ -393,8 +424,10 @@ void BhlBoundary(Mesh *pm) {
   const int nhydro = phydro->nhydro;
   const int nvars = nhydro + phydro->nscalars;
   const Real gamma = phydro->peos->eos_data.gamma;
+  const Real dfloor = phydro->peos->eos_data.dfloor;
+  const Real gamma_max = phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             uu_inf = bhl.uu_inf;
+             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
   const int starts[3] = {indcs.is, indcs.js, indcs.ks};
   const int ends[3] = {indcs.ie, indcs.je, indcs.ke};
   const int ncells[3] = {indcs.nx1 + 2 * indcs.ng,
@@ -476,27 +509,8 @@ void BhlBoundary(Mesh *pm) {
           if (dir == 2)
             sk = low ? start : end;
 
-          // Prescribe the upstream wind; copy and clip the other boundary
-          // states.
-          const bool inject = dir == 0 && !low;
-          for (int n = 0; n < nvars; ++n) {
-            Real value = inject ? 0.0 : w0(m, n, sk, sj, si);
-            if (inject) {
-              value = 0.0;
-              if (n == IDN)
-                value = rho_inf;
-              if (n == IEN)
-                value = eint_inf;
-              if (n == IVX)
-                value = uu_inf;
-            } else if (n == IVX + dir) {
-              value = low ? fmin(0.0, value) : fmax(0.0, value);
-            }
-            w0(m, n, k, j, i) = value;
-          }
-
-          // Densitized conserved variables must use the metric at the
-          // destination ghost cell.
+          // The upstream wind and the densitized conserved variables use the
+          // metric at the destination ghost cell.
           const Real x =
               CellCenterX(i - indcs.is, indcs.nx1, size.d_view(m).x1min,
                           size.d_view(m).x1max);
@@ -509,6 +523,31 @@ void BhlBoundary(Mesh *pm) {
           Real glower[4][4], gupper[4][4];
           ComputeMetricAndInverse(x, y, z, false, coord.bh_spin, glower,
                                   gupper);
+
+          // Prescribe the initial-data state on the upstream face; copy and
+          // clip the other boundary states.
+          if (dir == 0 && !low) {
+            Real uu[3];
+            const bool wind = InitialVelocity(
+                glower, gupper,
+                BoyerLindquistRadius(x, y, z, false, coord.bh_spin), wind_rmin,
+                uu_inf, gamma_max, uu);
+            w0(m, IDN, k, j, i) = wind ? rho_inf : dfloor;
+            w0(m, IEN, k, j, i) = eint_inf;
+            w0(m, IVX, k, j, i) = uu[0];
+            w0(m, IVY, k, j, i) = uu[1];
+            w0(m, IVZ, k, j, i) = uu[2];
+            for (int n = nhydro; n < nvars; ++n)
+              w0(m, n, k, j, i) = 0.0;
+          } else {
+            for (int n = 0; n < nvars; ++n) {
+              Real value = w0(m, n, sk, sj, si);
+              if (n == IVX + dir)
+                value = low ? fmin(0.0, value) : fmax(0.0, value);
+              w0(m, n, k, j, i) = value;
+            }
+          }
+
           HydPrim1D w;
           w.d = w0(m, IDN, k, j, i);
           w.e = w0(m, IEN, k, j, i);
