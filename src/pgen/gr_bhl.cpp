@@ -43,17 +43,24 @@
 //! primitive diode outflow: copy the adjacent active state and clip inflowing
 //! normal velocity.
 //!
-//! History (user_hist=true, 3D), one file per tag:
+//! History (user_hist=true, 3D), one file <basename>.user.<tag>.hst per tag.
+//! Column labels must fit history.cpp's 10-character header field.
 //!   flux0, flux1, ...: horizon, then flux_radii (default "12, 24").
 //!     mdot = -int rho*u^r dA, edot = int T^r_t dA, ldot = int T^r_phi dA,
 //!     Pdot_i = int T^r_i dA.
-//!   volume0, ...: volume_rmin (default horizon) < r_BL < volume_radii[n]
+//!     PdotH_i (HARMONIC_SLICED_KS=ON): Pdot_i in Cartesian harmonic
+//!     components, T^r_j dx^j/dX^i, on the same sphere and T slice. mdot, edot,
+//!     and ldot need no such column; they are the same in both charts.
+//!   gr-N, newtonian-N, delta_T-N for shell index N, starting at 0:
+//!     volume_rmin (default horizon) < r_BL < volume_radii[N]
 //!     (default flux_radii, capped by volume_integral_rmax), active cells only.
 //!     Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on gas),
 //!     Nw_i = int rho*x_i/|x|^3 d^3x (Newtonian force on hole),
 //!     dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, the initial
 //!     state re-evaluated cell by cell on the current mesh.
-//!     Labels must fit history.cpp's 10-character header field.
+//!   gr_harmonic-N (HARMONIC_SLICED_KS=ON) uses the same shell and fluid state
+//!     as gr-N, with T^{mu nu} and d_i g_{mu nu} evaluated in the Cartesian
+//!     harmonic chart on the common T slice.
 //! Angular sampling: flux_nlev (default 5); interpolation: flux_ninterp
 //! (default 2*nghost). All radii are Boyer-Lindquist radii r_BL. Surfaces of
 //! constant r_BL are spheroids of radius rs = r_BL - r_shift built like
@@ -90,13 +97,44 @@
 #include "parameter_input.hpp"
 #include "pgen/pgen.hpp"
 
+namespace {
+
+struct VolumeHistoryGroup {
+  const char *tag_prefix;
+  const char *labels[3];
+};
+
+// Group g owns columns 3g..3g+2 of VolumeSum; kVolumeGroups lists the groups in
+// this order.
+enum VolumeGroupIndex {
+  kGroupGr,
+  kGroupNewtonian,
+  kGroupDeltaT,
+#if HARMONIC_SLICED_KS_ENABLED
+  kGroupHarmonic,
+#endif
+  kVolumeGroupCount
+};
+
+constexpr VolumeHistoryGroup kVolumeGroups[] = {
+    {"gr-", {"Gr_x", "Gr_y", "Gr_z"}},
+    {"newtonian-", {"Nw_x", "Nw_y", "Nw_z"}},
+    {"delta_T-", {"dT^t_x", "dT^t_y", "dT^t_z"}},
+#if HARMONIC_SLICED_KS_ENABLED
+    {"gr_harmonic-", {"GrH_X", "GrH_Y", "GrH_Z"}},
+#endif
+};
+static_assert(sizeof(kVolumeGroups) / sizeof(kVolumeGroups[0]) ==
+                  kVolumeGroupCount,
+              "kVolumeGroups must list one entry per VolumeGroupIndex");
+using VolumeSum = array_sum::array_type<Real, 3 * kVolumeGroupCount>;
+
+} // namespace
+
 namespace Kokkos {
-// Nine components keep the volume reducer's CUDA scratch allocation small.
-template <> struct reduction_identity<array_sum::array_type<Real, 9>> {
+template <> struct reduction_identity<VolumeSum> {
   KOKKOS_FORCEINLINE_FUNCTION
-  static array_sum::array_type<Real, 9> sum() {
-    return array_sum::array_type<Real, 9>();
-  }
+  static VolumeSum sum() { return VolumeSum(); }
 };
 } // namespace Kokkos
 
@@ -106,8 +144,8 @@ struct BhlParameters {
   Real rho_inf, eint_inf, uu_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
-  // +1 (-1) if the mesh covers x_d >= 0 (<= 0) with a reflecting face at x_d =
-  // 0
+  // +1 (-1) if the mesh covers x_d >= 0 (<= 0) with a reflecting face at
+  // x_d = 0
   int fold[3];
   int symmetry_factor;
 };
@@ -330,7 +368,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         Fatal("Each volume radius must exceed volume_rmin after the outer "
               "cutoff.");
       }
-      user_hist_tags.push_back("volume" + std::to_string(n));
+      for (const auto &group : kVolumeGroups) {
+        user_hist_tags.push_back(group.tag_prefix + std::to_string(n));
+      }
     }
   }
 
@@ -569,17 +609,93 @@ void BhlBoundary(Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
+// Contract the symmetric stress with one spatial metric derivative. Each
+// off-diagonal term occurs twice, canceling the overall factor of 1/2.
+KOKKOS_INLINE_FUNCTION
+Real MetricForce(const Real u[4], const Real gupper[][4], const Real dg[][4],
+                 const Real enthalpy, const Real pressure) {
+  Real source = 0.0;
+  for (int mu = 0; mu < 4; ++mu) {
+    for (int nu = mu; nu < 4; ++nu) {
+      const Real stress = enthalpy * u[mu] * u[nu] + pressure * gupper[mu][nu];
+      source += (mu == nu ? 0.5 : 1.0) * dg[mu][nu] * stress;
+    }
+  }
+  return source;
+}
+
+#if HARMONIC_SLICED_KS_ENABLED
+// Map an event and its four-velocity from harmonic-sliced KS to Cartesian
+// harmonic coordinates. Both charts have T = t_KS - 2M ln[(r-r_-)/(2M)]
+// outside the horizon. The spatial map is X^i = x^i - M n^i, with
+// n^x + i n^y = (x + i y)/(r + i a) and n^z = z/r. Apply its Jacobian by
+// differentiating n^i along u^j. The charts share theta and phi, and the
+// spheroidal radius of X^i is r - M.
+KOKKOS_INLINE_FUNCTION
+void ToHarmonic(const Real x, const Real y, const Real z, const Real r_bl,
+                const Real a, const Real u[4], Real pos_harm[3],
+                Real u_harm[4]) {
+  constexpr Real mass = 1.0;
+  const Real r = r_bl; // CKS spheroidal radius, equal to r_BL in this chart
+  const Real r2_a2 = SQR(r) + SQR(a);
+  const Real nhat[3] = {(r * x + a * y) / r2_a2, (r * y - a * x) / r2_a2,
+                        z / r};
+  const Real sigma = SQR(r) + SQR(a * nhat[2]);
+  const Real ur =
+      (r * (x * u[1] + y * u[2]) + (r + SQR(a) / r) * z * u[3]) / sigma;
+  const Real dn_dtau[3] = {
+      (r * u[1] + a * u[2] + (x - 2.0 * r * nhat[0]) * ur) / r2_a2,
+      (r * u[2] - a * u[1] + (y - 2.0 * r * nhat[1]) * ur) / r2_a2,
+      (u[3] - nhat[2] * ur) / r};
+  u_harm[0] = u[0];
+  for (int d = 0; d < 3; ++d)
+    u_harm[d + 1] = u[d + 1] - mass * dn_dtau[d];
+  pos_harm[0] = x - mass * nhat[0];
+  pos_harm[1] = y - mass * nhat[1];
+  pos_harm[2] = (r - mass) * nhat[2];
+}
+
+// GR force integrand in Cartesian harmonic coordinates. The metric derivative
+// there includes derivatives of the Jacobian used in its metric pullback.
+KOKKOS_INLINE_FUNCTION
+void HarmonicMetricForce(const Real x, const Real y, const Real z,
+                         const Real r_bl, const Real a, const Real u[4],
+                         const Real enthalpy, const Real pressure,
+                         Real force[3]) {
+  Real pos_harm[3], u_harm[4];
+  ToHarmonic(x, y, z, r_bl, a, u, pos_harm, u_harm);
+  Real glower[4][4], gupper[4][4], dg[3][4][4];
+  cartesian_harmonic::ComputeMetricAndInverse(
+      pos_harm[0], pos_harm[1], pos_harm[2], false, a, glower, gupper);
+  cartesian_harmonic::ComputeMetricDerivatives(
+      pos_harm[0], pos_harm[1], pos_harm[2], false, a, dg[0], dg[1], dg[2]);
+  for (int d = 0; d < 3; ++d) {
+    force[d] = MetricForce(u_harm, gupper, dg[d], enthalpy, pressure);
+  }
+}
+#endif
+
+//----------------------------------------------------------------------------------------
 // Integrate mass, energy, angular momentum, and Cartesian momentum fluxes on
-// one sphere.
+// one sphere, plus (HARMONIC_SLICED_KS) the momentum flux in Cartesian harmonic
+// components.
+constexpr const char *kSurfaceLabels[] = {"mdot",   "edot",   "ldot",
+                                          "Pdot_x", "Pdot_y", "Pdot_z",
+#if HARMONIC_SLICED_KS_ENABLED
+                                          "PdotH_X", "PdotH_Y", "PdotH_Z",
+#endif
+};
+constexpr int kSurfaceColumns =
+    sizeof(kSurfaceLabels) / sizeof(kSurfaceLabels[0]);
+
 void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
   auto *phydro = pm->pmb_pack->phydro;
   auto &grid = *pm->pgen->spherical_grids[pdata->user_index];
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = phydro->peos->eos_data.gamma;
-  pdata->nhist = 6;
-  const char *labels[] = {"mdot", "edot", "ldot", "Pdot_x", "Pdot_y", "Pdot_z"};
+  pdata->nhist = kSurfaceColumns;
   for (int n = 0; n < pdata->nhist; ++n)
-    pdata->label[n] = labels[n];
+    pdata->label[n] = kSurfaceLabels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
   pdata->header_params = {{"radius", grid.radius + kRShift},
                           {"nangles", static_cast<Real>(grid.nangles)},
@@ -620,23 +736,52 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     const Real area = SqrtMinusDetMetric(glower, gupper) *
                       (SQR(r) + SQR(spin * cos(theta))) *
                       grid.solid_angles.h_view(n);
-    const Real enthalpy = rho + gamma * eint;
+    const Real enthalpy = rho + gamma * eint, pressure = (gamma - 1.0) * eint;
 
     pdata->hdata[0] -= rho * ur * area;
     pdata->hdata[1] += enthalpy * ur * ucov[0] * area;
     pdata->hdata[2] += enthalpy * ur * (-y * ucov[1] + x * ucov[2]) * area;
     for (int d = 0; d < 3; ++d) {
       pdata->hdata[3 + d] +=
-          (enthalpy * ur * ucov[d + 1] + (gamma - 1.0) * eint * dr[d]) * area;
+          (enthalpy * ur * ucov[d + 1] + pressure * dr[d]) * area;
     }
+#if HARMONIC_SLICED_KS_ENABLED
+    // The same sphere in Cartesian harmonic coordinates on the common T slice.
+    // Its spheroidal radius is r - M, and T, u^r, theta, and phi are shared,
+    // so only u_i and dr/dX^i change: sqrt(-g_harm) ((r-M)^2 + a^2 cos^2 theta)
+    // = r^2 + a^2 cos^2 theta keeps the area element, and mdot, edot, and ldot
+    // (Killing fluxes) are unchanged.
+    Real pos_harm[3], u_harm[4], glower_harm[4][4], gupper_harm[4][4];
+    ToHarmonic(x, y, z, r, spin, u, pos_harm, u_harm);
+    cartesian_harmonic::ComputeMetricAndInverse(pos_harm[0], pos_harm[1],
+                                                pos_harm[2], false, spin,
+                                                glower_harm, gupper_harm);
+    const Real r_harm = r - 1.0;
+    const Real denom_harm = 2.0 * SQR(r_harm) -
+                            (SQR(pos_harm[0]) + SQR(pos_harm[1]) +
+                             SQR(pos_harm[2])) +
+                            SQR(spin);
+    const Real dr_harm[3] = {
+        r_harm * pos_harm[0] / denom_harm, r_harm * pos_harm[1] / denom_harm,
+        (r_harm + SQR(spin) / r_harm) * pos_harm[2] / denom_harm};
+    for (int d = 0; d < 3; ++d) {
+      Real ucov_harm = 0.0;
+      for (int mu = 0; mu < 4; ++mu)
+        ucov_harm += glower_harm[d + 1][mu] * u_harm[mu];
+      pdata->hdata[6 + d] +=
+          (enthalpy * ur * ucov_harm + pressure * dr_harm[d]) * area;
+    }
+#endif
   }
 }
 
+
 //----------------------------------------------------------------------------------------
-// Integrate GR forces, Newtonian force estimates, and momentum relative to the
-// initial data over one radial mask.
-void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
-  const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
+// Integrate GR forces, Newtonian force estimates, momentum relative to the
+// initial data, and (HARMONIC_SLICED_KS) the Cartesian harmonic GR force over
+// one radial mask, for every group at once.
+void IntegrateVolumeHistory(Mesh *pm, const Real rmin, const Real rmax,
+                            VolumeSum &sum) {
   const auto indcs = pm->mb_indcs;
   const auto size = pm->pmb_pack->pmb->mb_size;
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
@@ -646,16 +791,6 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
              uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
-  pdata->nhist = 9;
-  const char *labels[] = {"Gr_x", "Gr_y",   "Gr_z",   "Nw_x",  "Nw_y",
-                          "Nw_z", "dT^t_x", "dT^t_y", "dT^t_z"};
-  for (int n = 0; n < pdata->nhist; ++n)
-    pdata->label[n] = labels[n];
-  pdata->symmetry_factor = bhl.symmetry_factor;
-  pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
-
-  using VolumeSum = array_sum::array_type<Real, 9>;
-  VolumeSum sum;
   const int nji = indcs.nx2 * indcs.nx1;
   const int nkji = indcs.nx3 * nji;
   Kokkos::parallel_reduce(
@@ -702,38 +837,62 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         FourVelocity(glower, gupper, uu_bg, u_bg, ucov_bg);
         const Real enthalpy_bg = rho_bg + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
-          Real source = 0.0;
-          // Contract the symmetric stress tensor with the metric derivative.
-          // Off-diagonal terms occur twice, canceling the overall factor of
-          // 1/2.
-          for (int mu = 0; mu < 4; ++mu) {
-            for (int nu = mu; nu < 4; ++nu) {
-              const Real stress =
-                  enthalpy * u[mu] * u[nu] + pressure * gupper[mu][nu];
-              source += (mu == nu ? 0.5 : 1.0) * dg[d][mu][nu] * stress;
-            }
-          }
-          accum.the_array[d] += vol * sqrt_mg * source;
-          accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
-          accum.the_array[6 + d] += vol * sqrt_mg *
-                                    (enthalpy * u[0] * ucov[d + 1] -
-                                     enthalpy_bg * u_bg[0] * ucov_bg[d + 1]);
+          accum.the_array[3 * kGroupGr + d] +=
+              vol * sqrt_mg * MetricForce(u, gupper, dg[d], enthalpy, pressure);
+          accum.the_array[3 * kGroupNewtonian + d] +=
+              vol * rho * pos[d] / (rad2 * sqrt(rad2));
+          accum.the_array[3 * kGroupDeltaT + d] +=
+              vol * sqrt_mg *
+              (enthalpy * u[0] * ucov[d + 1] -
+               enthalpy_bg * u_bg[0] * ucov_bg[d + 1]);
         }
+#if HARMONIC_SLICED_KS_ENABLED
+        Real harmonic_force[3];
+        HarmonicMetricForce(x, y, z, r_bl, spin, u, enthalpy, pressure,
+                            harmonic_force);
+        // sqrt(-g_harm) |det(dX/dx)| = sqrt(-g_sliced) = 1 on the common T
+        // slice.
+        for (int d = 0; d < 3; ++d) {
+          accum.the_array[3 * kGroupHarmonic + d] += vol * harmonic_force[d];
+        }
+#endif
       },
       sum);
-  // Column n is the (n % 3) component: zero if odd under a mirror plane, else
-  // scaled to the full domain.
-  for (int n = 0; n < pdata->nhist; ++n) {
-    pdata->hdata[n] =
-        (bhl.fold[n % 3] != 0) ? 0.0 : bhl.symmetry_factor * sum.the_array[n];
+}
+
+void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
+  const int shell = volume_tag / kVolumeGroupCount;
+  const int group = volume_tag % kVolumeGroupCount;
+  const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[shell];
+
+  // One integral yields every group of a shell. Reuse it while the shell and
+  // cycle match; HistoryOutput loads a shell's tags consecutively, so each
+  // shell is integrated once per output.
+  static VolumeSum sum;
+  static int cached_shell = -1, cached_cycle = -1;
+  if (shell != cached_shell || pm->ncycle != cached_cycle) {
+    IntegrateVolumeHistory(pm, rmin, rmax, sum);
+    cached_shell = shell;
+    cached_cycle = pm->ncycle;
+  }
+
+  pdata->nhist = 3;
+  pdata->symmetry_factor = bhl.symmetry_factor;
+  pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
+  for (int d = 0; d < 3; ++d) {
+    pdata->label[d] = kVolumeGroups[group].labels[d];
+    pdata->hdata[d] = (bhl.fold[d] != 0)
+                          ? 0.0
+                          : bhl.symmetry_factor * sum.the_array[3 * group + d];
   }
 }
 
 //----------------------------------------------------------------------------------------
-// The tag order is all flux surfaces followed by all integration volumes.
+// The tag order is all flux surfaces followed by the diagnostics for each
+// shell.
 void BhlHistory(HistoryData *pdata, Mesh *pm) {
-  static_assert(NHISTORY_VARIABLES >= 9,
-                "BHL history needs at least nine columns");
+  static_assert(NHISTORY_VARIABLES >= kSurfaceColumns,
+                "Too many BHL flux history columns");
   for (int n = 0; n < NHISTORY_VARIABLES; ++n)
     pdata->hdata[n] = 0.0;
   const int nflux = static_cast<int>(pm->pgen->spherical_grids.size());
