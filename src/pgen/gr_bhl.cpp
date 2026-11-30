@@ -75,6 +75,11 @@ struct BhlParameters {
 };
 BhlParameters bhl;
 
+// Copy of the conserved variables on BhlBoundary's source planes, so that
+// recovering the source-plane primitives does not modify u0 (see BhlBoundary).
+// Released by a Kokkos finalize hook so that the View does not outlive Kokkos.
+DvceArray5D<Real> bhl_cons_scratch;
+
 void BhlBoundary(Mesh *pm);
 void BhlHistory(HistoryData *pdata, Mesh *pm);
 
@@ -312,6 +317,32 @@ void BhlBoundary(Mesh *pm) {
                          indcs.nx2 > 1 ? indcs.nx2 + 2 * indcs.ng : 1,
                          indcs.nx3 > 1 ? indcs.nx3 + 2 * indcs.ng : 1};
   const int ndim = pm->three_d ? 3 : (pm->two_d ? 2 : 1);
+
+  // ConsToPrim also resets the conserved variables wherever a floor, the
+  // velocity ceiling, a c2p failure or excision applies. The source-plane
+  // refresh below covers those planes in every MeshBlock of the pack, not only
+  // at physical boundaries, so running it on u0 would apply that reset a second
+  // time (Hydro::ConToPrim follows) on the faces of interior MeshBlocks. The
+  // reset is not bitwise idempotent, so a full-domain run differed at round-off
+  // from the same problem with a reflecting face at the symmetry plane.
+  // Recover the primitives from a copy of each plane instead, so that only w0
+  // is refreshed.
+  auto &uscr = bhl_cons_scratch;
+  if (uscr.extent(0) != u0.extent(0) || uscr.extent(1) != u0.extent(1) ||
+      uscr.extent(2) != u0.extent(2) || uscr.extent(3) != u0.extent(3) ||
+      uscr.extent(4) != u0.extent(4)) {
+    static bool hook_registered = false;
+    if (!hook_registered) {
+      Kokkos::push_finalize_hook(
+          []() { bhl_cons_scratch = DvceArray5D<Real>(); });
+      hook_registered = true;
+    }
+    uscr = DvceArray5D<Real>(
+        Kokkos::view_alloc("bhl_cons_scratch", Kokkos::WithoutInitializing),
+        u0.extent(0), u0.extent(1), u0.extent(2), u0.extent(3), u0.extent(4));
+  }
+  const int ncons = u0.extent_int(1);
+
   for (int dir = 0; dir < ndim; ++dir) {
     const int inner = 2 * dir, outer = inner + 1;
     if (pm->mesh_bcs[inner] != BoundaryFlag::user &&
@@ -328,7 +359,15 @@ void BhlBoundary(Mesh *pm) {
         continue;
       const int plane = side == 0 ? starts[dir] : ends[dir];
       lower[dir] = upper[dir] = plane;
-      phydro->peos->ConsToPrim(u0, w0, false, lower[0], upper[0], lower[1],
+      auto scr = uscr;
+      par_for(
+          "bhl_plane_copy", DevExeSpace(), 0, pm->pmb_pack->nmb_thispack - 1,
+          lower[2], upper[2], lower[1], upper[1], lower[0], upper[0],
+          KOKKOS_LAMBDA(int m, int k, int j, int i) {
+            for (int n = 0; n < ncons; ++n)
+              scr(m, n, k, j, i) = u0(m, n, k, j, i);
+          });
+      phydro->peos->ConsToPrim(uscr, w0, false, lower[0], upper[0], lower[1],
                                upper[1], lower[2], upper[2]);
     }
 
