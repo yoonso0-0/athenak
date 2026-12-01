@@ -248,12 +248,15 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
       outvars.emplace_back("velz",3,&(pm->pmb_pack->phydro->w0));
     }
 
+    const auto &eos = pm->pmb_pack->phydro->peos->eos_data;
+    const bool has_energy = eos.is_ideal || eos.is_lte_gas_rad;
+
     // hydro total energy
     if (variable.compare("hydro_u_e") == 0 ||
         variable.compare("hydro_u") == 0 ||
         variable.compare("rad_hydro_u_e") == 0 ||
         variable.compare("rad_hydro_u") == 0) {
-      if (pm->pmb_pack->phydro->peos->eos_data.is_ideal) {
+      if (has_energy) {
         outvars.emplace_back("ener",4,&(pm->pmb_pack->phydro->u0));
       }
     }
@@ -263,7 +266,7 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
         variable.compare("hydro_w") == 0 ||
         variable.compare("rad_hydro_w_e") == 0 ||
         variable.compare("rad_hydro_w") == 0) {
-      if (pm->pmb_pack->phydro->peos->eos_data.is_ideal) {
+      if (has_energy) {
         if (pm->pmb_pack->pdyngr != nullptr) {
           outvars.emplace_back("press",4,&(pm->pmb_pack->phydro->w0));
         } else {

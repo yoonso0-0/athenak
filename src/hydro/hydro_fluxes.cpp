@@ -19,6 +19,7 @@
 #include "coordinates/coordinates.hpp"
 #include "hydro.hpp"
 #include "eos/eos.hpp"
+#include "eos/lte_gas_rad.hpp"
 #include "reconstruct/recon.hpp"
 #include "hydro/rsolvers/advect_hyd.hpp"
 #include "hydro/rsolvers/llf_hyd.hpp"
@@ -46,6 +47,15 @@ void SolveFace(const EOS_Data &eos, const RegionIndcs &indcs,
                const DvceArray5D<Real> &wl,
                const DvceArray5D<Real> &wr,
                const DvceArray5D<Real> &flx) {
+  if constexpr (rsolver_method_ == Hydro_RSolver::llf_gr ||
+                rsolver_method_ == Hydro_RSolver::hlle_gr) {
+    if (eos.is_lte_gas_rad) {
+      // The LTE energy floor uses the reconstructed density, including when
+      // only a pressure floor is set.
+      lte::ApplyFloors(eos, wl(m,IDN,k,j,i), wl(m,IEN,k,j,i));
+      lte::ApplyFloors(eos, wr(m,IDN,k,j,i), wr(m,IEN,k,j,i));
+    }
+  }
   if constexpr (rsolver_method_ == Hydro_RSolver::advect) {
     Advect<ivx>(eos, m, k, j, i, is, js, ks, wl, wr, flx);
   } else if constexpr (rsolver_method_ == Hydro_RSolver::llf) {

@@ -18,6 +18,7 @@
 #include "mhd/mhd.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
+#include "eos/lte_c2p_hyd.hpp"
 #include "eos/ideal_c2p_mhd.hpp"
 #include "bvals.hpp"
 
@@ -118,13 +119,18 @@ void MeshBoundaryValuesCC::ConsToPrimCoarseBndry(const DvceArray5D<Real> &cons,
           Real glower[4][4], gupper[4][4];
           ComputeMetricAndInverse(x1v, x2v, x3v, flat, spin, glower, gupper);
 
-          HydCons1D u_sr;
-          Real s2;
-          TransformToSRHyd(u,glower,gupper,s2,u_sr);
           bool c2p_failure=false;
           int iter_used=0;
-          SingleC2P_IdealSRHyd(u_sr, eos, s2, w,
-                               dfloor_used, efloor_used, c2p_failure, iter_used);
+          if (eos.is_lte_gas_rad) {
+            lte::SingleC2P_GRHyd(u, glower, gupper, eos, w,
+                                dfloor_used, efloor_used, c2p_failure, iter_used);
+          } else {
+            HydCons1D u_sr;
+            Real s2;
+            TransformToSRHyd(u,glower,gupper,s2,u_sr);
+            SingleC2P_IdealSRHyd(u_sr, eos, s2, w,
+                                 dfloor_used, efloor_used, c2p_failure, iter_used);
+          }
 
           // apply velocity ceiling if necessary
           Real tmp = glower[1][1]*SQR(w.vx)
@@ -204,7 +210,8 @@ void MeshBoundaryValuesCC::PrimToConsFineBndry(const DvceArray5D<Real> &prim,
   auto &spin = pmy_pack->pcoord->coord_data.bh_spin;
   bool &is_sr = pmy_pack->pcoord->is_special_relativistic;
   bool &is_gr = pmy_pack->pcoord->is_general_relativistic;
-  Real &gamma = pmy_pack->phydro->peos->eos_data.gamma;
+  auto &eos = pmy_pack->phydro->peos->eos_data;
+  Real &gamma = eos.gamma;
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
 
@@ -268,7 +275,12 @@ void MeshBoundaryValuesCC::PrimToConsFineBndry(const DvceArray5D<Real> &prim,
 
           Real glower[4][4], gupper[4][4];
           ComputeMetricAndInverse(x1v, x2v, x3v, flat, spin, glower, gupper);
-          SingleP2C_IdealGRHyd(glower, gupper, w, gamma, u);
+          if (eos.is_lte_gas_rad) {
+            lte::ApplyFloors(eos, w.d, w.e);
+            lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
+          } else {
+            SingleP2C_IdealGRHyd(glower, gupper, w, gamma, u);
+          }
         } else if (is_sr) {
           SingleP2C_IdealSRHyd(w, gamma, u);
         } else {

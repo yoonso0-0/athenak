@@ -90,11 +90,12 @@ void HistoryOutput::LoadOutputData(Mesh *pm) {
 
 void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
   auto &eos_data = pm->pmb_pack->phydro->peos->eos_data;
+  const bool has_energy = eos_data.is_ideal || eos_data.is_lte_gas_rad;
   int &nhydro_ = pm->pmb_pack->phydro->nhydro;
   int &nscalars_ = pm->pmb_pack->phydro->nscalars;
 
   // set number of and names of history variables for hydro
-  if (eos_data.is_ideal) {
+  if (has_energy) {
     pdata->nhist = 8;
   } else {
     pdata->nhist = 7;
@@ -106,7 +107,7 @@ void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
   pdata->label[IM1] = "1-mom";
   pdata->label[IM2] = "2-mom";
   pdata->label[IM3] = "3-mom";
-  if (eos_data.is_ideal) {
+  if (has_energy) {
     pdata->label[IEN] = "tot-E";
   }
   pdata->label[nhydro_  ] = "1-KE";
@@ -150,7 +151,7 @@ void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
     hvars.the_array[IM1] = vol*u0_(m,IM1,k,j,i);
     hvars.the_array[IM2] = vol*u0_(m,IM2,k,j,i);
     hvars.the_array[IM3] = vol*u0_(m,IM3,k,j,i);
-    if (eos_data.is_ideal) {
+    if (has_energy) {
       hvars.the_array[IEN] = vol*u0_(m,IEN,k,j,i);
     }
 

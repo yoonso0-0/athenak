@@ -17,6 +17,7 @@
 
 #include "coordinates/cartesian_ks.hpp"
 #include "coordinates/cell_locations.hpp"
+#include "eos/lte_gas_rad.hpp"
 
 namespace hydro {
 //----------------------------------------------------------------------------------------
@@ -49,8 +50,15 @@ void HLLE_GR(const EOS_Data &eos, const RegionIndcs &indcs,
   Real wr_ivy = wr(m,ivy,k,j,i);
   Real wr_ivz = wr(m,ivz,k,j,i);
 
-  Real wl_ipr = eos.IdealGasPressure(wl(m,IEN,k,j,i));
-  Real wr_ipr = eos.IdealGasPressure(wr(m,IEN,k,j,i));
+  lte::ThermodynamicState therm_l{}, therm_r{};
+  if (eos.is_lte_gas_rad) {
+    therm_l = lte::Thermodynamics(eos, wl_idn, wl(m,IEN,k,j,i));
+    therm_r = lte::Thermodynamics(eos, wr_idn, wr(m,IEN,k,j,i));
+  }
+  const Real wl_ipr = eos.is_lte_gas_rad ? therm_l.pressure
+                                       : eos.IdealGasPressure(wl(m,IEN,k,j,i));
+  const Real wr_ipr = eos.is_lte_gas_rad ? therm_r.pressure
+                                       : eos.IdealGasPressure(wr(m,IEN,k,j,i));
 
   // Extract position of interface
   Real &x1min = size.d_view(m).x1min;
@@ -129,15 +137,21 @@ void HLLE_GR(const EOS_Data &eos, const RegionIndcs &indcs,
   ulr[ivz] = glower[ivz][0]  *uur[0]   + glower[ivz][ivx]*uur[ivx] +
              glower[ivz][ivy]*uur[ivy] + glower[ivz][ivz]*uur[ivz];
 
-  // Calculate wavespeeds in left state
-  Real lp_l, lm_l;
-  eos.IdealGRHydroSoundSpeeds(wl_idn, wl_ipr, uul[0], uul[ivx], gupper[0][0],
-                              gupper[0][ivx], gupper[ivx][ivx], lp_l, lm_l);
-
-  // Calculate wavespeeds in right state
-  Real lp_r, lm_r;
-  eos.IdealGRHydroSoundSpeeds(wr_idn, wr_ipr, uur[0], uur[ivx], gupper[0][0],
-                              gupper[0][ivx], gupper[ivx][ivx], lp_r, lm_r);
+  // Calculate wavespeeds in both states.
+  Real lp_l, lm_l, lp_r, lm_r;
+  if (eos.is_lte_gas_rad) {
+    EOS_Data::GRHydroSoundSpeedsFromCs2(therm_l.sound_speed_sq, uul[0], uul[ivx],
+                                       gupper[0][0], gupper[0][ivx], gupper[ivx][ivx],
+                                       lp_l, lm_l);
+    EOS_Data::GRHydroSoundSpeedsFromCs2(therm_r.sound_speed_sq, uur[0], uur[ivx],
+                                       gupper[0][0], gupper[0][ivx], gupper[ivx][ivx],
+                                       lp_r, lm_r);
+  } else {
+    eos.IdealGRHydroSoundSpeeds(wl_idn, wl_ipr, uul[0], uul[ivx], gupper[0][0],
+                               gupper[0][ivx], gupper[ivx][ivx], lp_l, lm_l);
+    eos.IdealGRHydroSoundSpeeds(wr_idn, wr_ipr, uur[0], uur[ivx], gupper[0][0],
+                               gupper[0][ivx], gupper[ivx][ivx], lp_r, lm_r);
+  }
 
   // Calculate extremal wavespeeds
   Real lambda_l = fmin(lm_l, lm_r);
@@ -145,8 +159,8 @@ void HLLE_GR(const EOS_Data &eos, const RegionIndcs &indcs,
 
   // Calculate difference du =  U_R - U_l in conserved quantities (rho u^0 and T^0_\mu)
   HydCons1D du;
-  Real wgas_l = wl_idn + gamma_prime * wl_ipr;
-  Real wgas_r = wr_idn + gamma_prime * wr_ipr;
+  Real wgas_l = eos.is_lte_gas_rad ? therm_l.enthalpy : wl_idn + gamma_prime * wl_ipr;
+  Real wgas_r = eos.is_lte_gas_rad ? therm_r.enthalpy : wr_idn + gamma_prime * wr_ipr;
   Real qa = wgas_r * uur[0];
   Real qb = wgas_l * uul[0];
   du.d  = wr_idn * uur[0] - wl_idn * uul[0];

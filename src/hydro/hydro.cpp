@@ -57,6 +57,17 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
       peos = new IdealHydro(ppack, pin);
     }
     nhydro = 5;
+  } else if (eqn_of_state == "lte_gas_rad") {
+    if (!pmy_pack->pcoord->is_general_relativistic || pin->DoesBlockExist("radiation")) {
+      std::cerr << "### FATAL ERROR: <hydro>/eos = lte_gas_rad requires fixed-metric "
+                << "GR hydro with trapped photons evolved as part of the fluid."
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    auto *gr_eos = new IdealGRHydro(ppack, pin);
+    gr_eos->EnableLTEGasRadiation(pin);
+    peos = gr_eos;
+    nhydro = 5;
   // isothermal EOS
   } else if (eqn_of_state.compare("isothermal") == 0) {
     if (pmy_pack->pcoord->is_special_relativistic ||

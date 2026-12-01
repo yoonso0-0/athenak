@@ -6,18 +6,24 @@
 //! \file ideal_grhyd.cpp
 //! \brief derived class that implements ideal gas EOS in general relativistic hydro
 //! Uses the same algorithm as implemented for SR hydro.
+//! Supports an opt-in LTE gas and photon EOS.
 
 #include <float.h>
+
+#include <cstdlib>
+#include <iostream>
 
 #include "athena.hpp"
 #include "mesh/mesh.hpp"
 #include "hydro/hydro.hpp"
 #include "eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
+#include "eos/lte_c2p_hyd.hpp"
 
 #include "coordinates/coordinates.hpp"
 #include "coordinates/cartesian_ks.hpp"
 #include "coordinates/cell_locations.hpp"
+#include "units/units.hpp"
 
 //----------------------------------------------------------------------------------------
 // ctor: also calls EOS base class constructor
@@ -30,9 +36,31 @@ IdealGRHydro::IdealGRHydro(MeshBlockPack *pp, ParameterInput *pin) :
   eos_data.gamma_max = pin->GetOrAddReal("hydro","gamma_max",(FLT_MAX));  // gamma ceiling
 }
 
+void IdealGRHydro::EnableLTEGasRadiation(ParameterInput *pin) {
+  // The LTE C2P has no entropy floor; reject one instead of silently ignoring it.
+  // The base EOS initializes sfloor to FLT_MIN when no floor is requested.
+  if (eos_data.sfloor > FLT_MIN) {
+    std::cerr << "### FATAL ERROR: <hydro>/sfloor is unsupported with lte_gas_rad."
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
+  // a_rad in code units: energy density / theta^4, theta = k_B T/(mu m_u c^2), with
+  // density in units of <problem>/density_scale. The collision generator uses the
+  // same density scale and mu. Do the cgs conversion in double precision.
+  using units::Units;
+  const double density = pin->GetReal("problem", "density_scale");
+  const double mu = pin->GetOrAddReal("problem", "mu", 0.6);
+  const double c2 = SQR(static_cast<double>(Units::speed_of_light_cgs));
+  const double t_unit = mu*Units::atomic_mass_unit_cgs*c2/Units::k_boltzmann_cgs;
+  eos_data.arad = Units::rad_constant_cgs*SQR(SQR(t_unit))/(density*c2);
+  eos_data.is_lte_gas_rad = true;
+  eos_data.is_ideal = false;
+}
+
 //----------------------------------------------------------------------------------------
 //! \fn void ConsToPrim()
-//! \brief Converts conserved into primitive variables for an ideal gas in GR hydro.
+//! \brief Converts conserved into primitive variables in GR hydro.
 //! Operates over range of cells given in argument list.
 
 void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
@@ -56,6 +84,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
   auto &dexcise_ = pmy_pack->pcoord->coord_data.dexcise;
   auto &pexcise_ = pmy_pack->pcoord->coord_data.pexcise;
+  const Real lte_eexcise = use_excise && eos.is_lte_gas_rad
+      ? lte::InternalEnergyFromPressure(eos, dexcise_, pexcise_) : 0.0;
 
   const int ni   = (iu - il + 1);
   const int nji  = (ju - jl + 1)*ni;
@@ -109,7 +139,7 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         w.vx = 0.0;
         w.vy = 0.0;
         w.vz = 0.0;
-        w.e = pexcise_/gm1;
+        w.e = eos.is_lte_gas_rad ? lte_eexcise : pexcise_/gm1;
         excised = true;
       }
       if (only_testfloors) {
@@ -120,15 +150,20 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     }
 
     if (!(excised)) {
-      // calculate SR conserved quantities
-      HydCons1D u_sr;
-      Real s2;
-      TransformToSRHyd(u,glower,gupper,s2,u_sr);
+      if (eos.is_lte_gas_rad) {
+        lte::SingleC2P_GRHyd(u, glower, gupper, eos, w,
+                            dfloor_used, efloor_used, c2p_failure, iter_used);
+      } else {
+        // calculate SR conserved quantities
+        HydCons1D u_sr;
+        Real s2;
+        TransformToSRHyd(u,glower,gupper,s2,u_sr);
 
-      // call c2p function
-      // (inline function in ideal_c2p_hyd.hpp file)
-      SingleC2P_IdealSRHyd(u_sr, eos, s2, w,
-                           dfloor_used, efloor_used, c2p_failure, iter_used);
+        // call c2p function
+        // (inline function in ideal_c2p_hyd.hpp file)
+        SingleC2P_IdealSRHyd(u_sr, eos, s2, w,
+                             dfloor_used, efloor_used, c2p_failure, iter_used);
+      }
 
       // apply velocity ceiling if necessary
       Real tmp = glower[1][1]*SQR(w.vx)
@@ -168,7 +203,11 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
 
       // reset conserved variables if floor, ceiling, failure, or excision encountered
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure || excised) {
-        SingleP2C_IdealGRHyd(glower, gupper, w, eos.gamma, u);
+        if (eos.is_lte_gas_rad) {
+          lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
+        } else {
+          SingleP2C_IdealGRHyd(glower, gupper, w, eos.gamma, u);
+        }
         cons(m,IDN,k,j,i) = u.d;
         cons(m,IM1,k,j,i) = u.mx;
         cons(m,IM2,k,j,i) = u.my;
@@ -214,7 +253,8 @@ void IdealGRHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
   int &nmb = pmy_pack->nmb_thispack;
-  Real &gamma = eos_data.gamma;
+  auto eos = eos_data;
+  Real gamma = eos.gamma;
 
   par_for("grhyd_p2c", DevExeSpace(), 0, (nmb-1), kl, ku, jl, ju, il, iu,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
@@ -244,7 +284,11 @@ void IdealGRHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &
 
     // call p2c function
     HydCons1D u;
-    SingleP2C_IdealGRHyd(glower, gupper, w, gamma, u);
+    if (eos.is_lte_gas_rad) {
+      lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
+    } else {
+      SingleP2C_IdealGRHyd(glower, gupper, w, gamma, u);
+    }
 
     // Set conserved quantities
     cons(m,IDN,k,j,i) = u.d;

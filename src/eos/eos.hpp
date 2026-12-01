@@ -33,6 +33,8 @@ struct EOS_Data {
   Real sigma_max;    // ceiling on magnetization in MHD
   int c2p_max_iter;  // max iterations in relativistic C2P root find
   Real c2p_tol;      // convergence tolerance in relativistic C2P root find
+  bool is_lte_gas_rad = false;
+  Real arad = 0.0;    // LTE photon energy density / theta^4, theta = k_B*T/(mu*m_u*c^2)
 
   // IDEAL GAS PRESSURE: converts primitive variable (either internal energy density e
   // or temperature e/d) into pressure.
@@ -137,11 +139,15 @@ struct EOS_Data {
   void IdealGRHydroSoundSpeeds(const Real d, const Real p, const Real u0, const Real u1,
                                const Real g00, const Real g01, const Real g11,
                                Real& l_p, Real& l_m) const {
-    // Parameters and constants
-    const Real discriminant_tol = -1.0e-10;  // values between this and 0 are considered 0
+    const Real cs_sq = gamma * p / (d + gamma*p/(gamma - 1.0));
+    GRHydroSoundSpeedsFromCs2(cs_sq, u0, u1, g00, g01, g11, l_p, l_m);
+  }
 
-    // Calculate comoving sound speed
-    Real cs_sq = gamma * p / (d + gamma*p/(gamma - 1.0));
+  KOKKOS_INLINE_FUNCTION
+  static void GRHydroSoundSpeedsFromCs2(const Real cs_sq, const Real u0, const Real u1,
+                                       const Real g00, const Real g01, const Real g11,
+                                       Real &l_p, Real &l_m) {
+    const Real discriminant_tol = -1.0e-10;  // values between this and 0 are considered 0
 
     // Set sound speeds in appropriate coordinates
     Real a = SQR(u0) - (g00 + SQR(u0)) * cs_sq;
@@ -306,6 +312,7 @@ class IdealGRHydro : public EquationOfState {
   using EquationOfState::PrimToCons;
 
   IdealGRHydro(MeshBlockPack *pp, ParameterInput *pin);
+  void EnableLTEGasRadiation(ParameterInput *pin);
   void ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                   const bool only_testfloors,
                   const int il, const int iu, const int jl, const int ju,

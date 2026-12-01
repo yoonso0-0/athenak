@@ -13,6 +13,7 @@
 #include "athena.hpp"
 #include "mesh/mesh.hpp"
 #include "eos/eos.hpp"
+#include "eos/lte_gas_rad.hpp"
 #include "cartesian_ks.hpp"
 #include "coordinates.hpp"
 #include "cell_locations.hpp"
@@ -156,7 +157,9 @@ void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &e
     const Real &uu1  = prim(m,IVX,k,j,i);
     const Real &uu2  = prim(m,IVY,k,j,i);
     const Real &uu3  = prim(m,IVZ,k,j,i);
-    Real pgas = eos.IdealGasPressure(prim(m,IEN,k,j,i));
+    const Real eint = prim(m,IEN,k,j,i);
+    const Real ptot = eos.is_lte_gas_rad ? lte::Pressure(eos, rho, eint)
+                                         : eos.IdealGasPressure(eint);
 
     // Calculate 4-velocity (exploiting symmetry of metric)
     Real uu_sq = glower[1][1]*uu1*uu1 +2.0*glower[1][2]*uu1*uu2 +2.0*glower[1][3]*uu1*uu3
@@ -170,8 +173,8 @@ void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &e
     Real u3 = uu3 - alpha * gamma * gupper[0][3];
 
     // Calculate stress-energy tensor
-    Real wtot = rho + gamma_prime * pgas;
-    Real ptot = pgas;
+    const Real wtot = eos.is_lte_gas_rad ? lte::EnthalpyDensity(eos, rho, eint, ptot)
+                                         : rho + gamma_prime * ptot;
     Real tt[4][4];
     tt[0][0] = wtot * u0 * u0 + ptot * gupper[0][0];
     tt[0][1] = wtot * u0 * u1 + ptot * gupper[0][1];
