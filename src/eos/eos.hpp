@@ -34,6 +34,7 @@ struct EOS_Data {
   int c2p_max_iter;  // max iterations in relativistic C2P root find
   Real c2p_tol;      // convergence tolerance in relativistic C2P root find
   bool is_lte_gas_rad = false;
+  int de_scalar = -1;  // passive entropy scalar for shock-flagged GR hydro
   Real arad = 0.0;    // LTE photon energy density / theta^4, theta = k_B*T/(mu*m_u*c^2)
 
   // IDEAL GAS PRESSURE: converts primitive variable (either internal energy density e

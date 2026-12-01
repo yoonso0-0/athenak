@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -85,6 +86,16 @@ void UserHistory(HistoryData *pdata, Mesh *pm);
 void AccretionFluxes(HistoryData *pdata, Mesh *pm);
 void VolumeIntegrals(HistoryData *pdata, Mesh *pm);
 void GlobalIntegrals(HistoryData *pdata, Mesh *pm);
+
+void DebrisShockFlag(Mesh *pm, const Real bdt);
+
+// Shock-flagged entropy scheme (<problem>/dual_energy): relative pressure jump
+// p_max/p_min - 1 over a cell and its face neighbours above which a compressing
+// cell (div u < 0) is flagged as shocked, and the gradient whose alignment with
+// grad(rho) must also hold (<problem>/de_gradient; see ShockCompression).
+Real de_delta = 0.1;
+enum DeGradient {kNoGradient, kPressureGradient, kTemperatureGradient};
+int de_gradient = kTemperatureGradient;
 
 // Equatorial fold of the flux surfaces: +1 (-1) maps every point onto the
 // upper (lower) half-domain by reflection through z = 0; 0 means no fold.
@@ -456,6 +467,46 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     user_hist_tags.push_back("volume");
     user_hist_tags.push_back("global");
   }
+  const bool dual_energy = pin->GetOrAddBoolean("problem", "dual_energy", false);
+  de_delta = pin->GetOrAddReal("problem", "de_delta", 0.1);
+  const std::string gradient =
+      pin->GetOrAddString("problem", "de_gradient", "temperature");
+  const int de_k = dual_energy ? 0 : -1;
+  if (dual_energy) {
+    if (gradient == "none") {
+      de_gradient = kNoGradient;
+    } else if (gradient == "pressure") {
+      de_gradient = kPressureGradient;
+    } else if (gradient == "temperature") {
+      de_gradient = kTemperatureGradient;
+    } else {
+      Fatal("<problem>/de_gradient must be none, pressure, or temperature.");
+    }
+    if (!(de_delta >= 0.0 && std::isfinite(de_delta)))
+      Fatal("<problem>/de_delta must be finite and nonnegative.");
+    if (phydro->nscalars < de_k + 1)
+      Fatal("<problem>/dual_energy needs <hydro>/nscalars >= 1.");
+    if (!pmy_mesh_->three_d)
+      Fatal("<problem>/dual_energy requires a 3D mesh.");
+    if (pmy_mesh_->mb_indcs.ng < 4)
+      Fatal("<problem>/dual_energy requires nghost >= 4.");
+    // The flag arrays are sized for the initial MeshBlock count.
+    if (pmy_mesh_->adaptive)
+      Fatal("<problem>/dual_energy does not support adaptive refinement.");
+    if (user_srcs && user_srcs_func != nullptr &&
+        user_srcs_func != DebrisShockFlag)
+      Fatal("<problem>/dual_energy uses the user source-term hook.");
+    phydro->peos->eos_data.de_scalar = de_k;
+    user_srcs = true;
+    user_srcs_func = DebrisShockFlag;
+    const auto &ic = pmy_mesh_->mb_indcs;
+    const int nmb = phydro->u0.extent_int(0);
+    const int n3 = ic.nx3 + 2*ic.ng, n2 = ic.nx2 + 2*ic.ng, n1 = ic.nx1 + 2*ic.ng;
+    Kokkos::realloc(phydro->de_eneq, nmb, n3, n2, n1);
+    Kokkos::realloc(phydro->de_candidate, nmb, n3, n2, n1);
+    Kokkos::deep_copy(phydro->de_eneq, true);  // energy equation until first flagging
+  }
+
   if (restart)
     return;
 
@@ -725,6 +776,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         w0(m, IVZ, k, j, i) = uu3;
         for (int n = nhydro; n < nvars; ++n) {
           w0(m, n, k, j, i) = 0.0;
+        }
+        if (dual_energy) {
+          w0(m, nhydro + de_k, k, j, i) = lte::EntropyScalar(eos, rho, eint);
         }
       });
 
@@ -1192,6 +1246,96 @@ void GlobalIntegrals(HistoryData *pdata, Mesh *pm) {
   const Real factor = static_cast<Real>(pdata->symmetry_factor);
   for (int n = 0; n < nglob; ++n)
     pdata->hdata[n] = factor * sum.the_array[n];
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn bool ShockCompression()
+//! \brief Shock test for one cell from primitives w: the cell compresses
+//! (div v < 0), the total pressure over the cell and its six face neighbours
+//! satisfies p_max > dlim * p_min, and, unless gradient = kNoGradient, grad(rho)
+//! does not point against grad(p) or grad(T) (Schaal & Springel 2015, criterion 2).
+//! Across a shock p, T and rho all rise together; at a contact rho and T jump in
+//! opposite directions at nearly uniform p. Gradients are centred differences.
+
+KOKKOS_INLINE_FUNCTION
+bool ShockCompression(const DvceArray5D<Real> &w, const int m, const int k,
+                      const int j, const int i, const Real h1, const Real h2,
+                      const Real h3, const Real dlim, const int gradient,
+                      const EOS_Data &eos) {
+  const Real div = (w(m,IVX,k,j,i+1) - w(m,IVX,k,j,i-1))*h1 +
+                   (w(m,IVY,k,j+1,i) - w(m,IVY,k,j-1,i))*h2 +
+                   (w(m,IVZ,k+1,j,i) - w(m,IVZ,k-1,j,i))*h3;
+  if (!(div < 0.0)) return false;
+  // stencil order: centre, then -/+ neighbours along x1, x2, x3
+  const int di[7] = {0, -1, 1, 0, 0, 0, 0};
+  const int dj[7] = {0, 0, 0, -1, 1, 0, 0};
+  const int dk[7] = {0, 0, 0, 0, 0, -1, 1};
+  Real d[7], q[7];
+  Real pmin = std::numeric_limits<Real>::max(), pmax = 0.0;
+  for (int n = 0; n < 7; ++n) {
+    d[n] = w(m,IDN,k+dk[n],j+dj[n],i+di[n]);
+    q[n] = lte::Pressure(eos, d[n], w(m,IEN,k+dk[n],j+dj[n],i+di[n]));
+    pmin = fmin(pmin, q[n]);
+    pmax = fmax(pmax, q[n]);
+  }
+  if (!(pmax > dlim*pmin)) return false;
+  if (gradient == kNoGradient) return true;
+  if (gradient == kTemperatureGradient) {
+    for (int n = 1; n < 7; ++n) q[n] = lte::TemperatureFromPressure(eos, d[n], q[n]);
+  }
+  const Real grad_dot = (q[2] - q[1])*(d[2] - d[1])*h1*h1 +
+                        (q[4] - q[3])*(d[4] - d[3])*h2*h2 +
+                        (q[6] - q[5])*(d[6] - d[5])*h3*h3;
+  return grad_dot >= 0.0;
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void DebrisShockFlag()
+//! \brief User source-term hook for the shock-flagged entropy scheme: sets
+//! Hydro::de_eneq (energy equation in ConsToPrim) from the stage-start
+//! primitives w0. A cell is flagged if it or one of its face neighbours
+//! satisfies ShockCompression. The flag is set on the whole array including
+//! ghost zones, which ConsToPrim also converts; the two outermost ghost layers
+//! (no room for the stencil) use the energy equation. Adds no source term.
+
+void DebrisShockFlag(Mesh *pm, const Real bdt) {
+  (void)bdt;
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &indcs = pm->mb_indcs;
+  const int n1 = indcs.nx1 + 2 * indcs.ng;
+  const int n2 = indcs.nx2 + 2 * indcs.ng;
+  const int n3 = indcs.nx3 + 2 * indcs.ng;
+  const int nmb = pmbp->nmb_thispack;
+  auto &w0 = pmbp->phydro->w0;
+  auto &flag = pmbp->phydro->de_eneq;
+  auto &size = pmbp->pmb->mb_size;
+  const auto eos = pmbp->phydro->peos->eos_data;
+  auto candidate = pmbp->phydro->de_candidate;
+  const Real dlim = 1.0 + de_delta;
+  const int gradient = de_gradient;
+  par_for(
+      "debris_shock_candidates", DevExeSpace(), 0, nmb - 1, 1, n3 - 2, 1,
+      n2 - 2, 1, n1 - 2, KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        const Real h1 = 0.5 / size.d_view(m).dx1;
+        const Real h2 = 0.5 / size.d_view(m).dx2;
+        const Real h3 = 0.5 / size.d_view(m).dx3;
+        candidate(m, k, j, i) =
+            ShockCompression(w0, m, k, j, i, h1, h2, h3, dlim, gradient, eos);
+      });
+  par_for(
+      "debris_shock_flag", DevExeSpace(), 0, nmb - 1, 0, n3 - 1, 0, n2 - 1, 0,
+      n1 - 1,
+      KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+        if (i < 2 || i > n1 - 3 || j < 2 || j > n2 - 3 || k < 2 || k > n3 - 3) {
+          flag(m, k, j, i) = true;
+          return;
+        }
+        flag(m, k, j, i) =
+            candidate(m, k, j, i) || candidate(m, k, j, i - 1) ||
+            candidate(m, k, j, i + 1) || candidate(m, k, j - 1, i) ||
+            candidate(m, k, j + 1, i) || candidate(m, k - 1, j, i) ||
+            candidate(m, k + 1, j, i);
+      });
 }
 
 } // namespace

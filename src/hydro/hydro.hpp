@@ -123,6 +123,9 @@ class Hydro {
   DvceArray5D<Real> wl3d;
   DvceArray5D<Real> wr3d;
 
+  DvceArray4D<bool> de_candidate;  // before widening the shock mask by one cell
+  DvceArray4D<bool> de_eneq;  // use conservative energy in shock cells
+
   // following used for FOFC
   DvceArray4D<bool> fofc;  // flag for each cell to indicate if FOFC is needed
   bool use_fofc = false;   // flag to enable FOFC

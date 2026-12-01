@@ -75,6 +75,13 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   int &nmb = pmy_pack->nmb_thispack;
   auto &fofc_ = pmy_pack->phydro->fofc;
   auto eos = eos_data;
+  auto flag = pmy_pack->phydro->de_eneq;
+  // dual energy only on full MeshBlock arrays (not, e.g., coarse buffers)
+  const bool de_grid = eos.de_scalar >= 0 && flag.extent(1) == cons.extent(2) &&
+                       flag.extent(2) == cons.extent(3) &&
+                       flag.extent(3) == cons.extent(4);
+  const bool count_de = de_grid && cons.data() == pmy_pack->phydro->u0.data();
+  const int scalar = nhyd + eos.de_scalar;
   Real gm1 = eos_data.gamma - 1.0;
 
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
@@ -93,8 +100,10 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   const int nmkji = nmb*nkji;
 
   int nfloord_=0, nfloore_=0, nceilv_=0, nfail_=0, maxit_=0;
+  int nenergy = 0;
   Kokkos::parallel_reduce("grhyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
-  KOKKOS_LAMBDA(const int &idx, int &sumd, int &sume, int &sumv, int &sumf, int &max_it) {
+  KOKKOS_LAMBDA(const int &idx, int &sumd, int &sume, int &sumv, int &sumf, int &max_it,
+                int &sum_energy) {
     int m = (idx)/nkji;
     int k = (idx - m*nkji)/nji;
     int j = (idx - m*nkji - k*nji)/ni;
@@ -149,11 +158,20 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       }
     }
 
-    if (!(excised)) {
-      if (eos.is_lte_gas_rad) {
+    bool from_entropy = false;
+    Real entropy = 0.0;
+    const bool have_scalar = de_grid && !only_testfloors && !excised && u.d > 0.0;
+    if (have_scalar) entropy = cons(m,scalar,k,j,i)/u.d;
+    const bool valid_entropy = have_scalar && lte::ValidEntropy(eos, entropy);
+    if (valid_entropy && !flag(m,k,j,i)) {
+      from_entropy = lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, w,
+                                             dfloor_used, efloor_used, iter_used);
+    }
+    if (!excised) {
+      if (!from_entropy && eos.is_lte_gas_rad) {
         lte::SingleC2P_GRHyd(u, glower, gupper, eos, w,
                             dfloor_used, efloor_used, c2p_failure, iter_used);
-      } else {
+      } else if (!from_entropy) {
         // calculate SR conserved quantities
         HydCons1D u_sr;
         Real s2;
@@ -183,11 +201,17 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
 
     // set FOFC flag and quit loop if this function called only to check floors
     if (only_testfloors) {
+      // The FOFC predictor contains only hydro variables. Use the stage-start
+      // primitive scalar to check eligibility without indexing utest's scalar slot.
+      if (de_grid && !flag(m,k,j,i) && u.d > 0.0 &&
+          lte::ValidEntropy(eos, prim(m,scalar,k,j,i))) efloor_used = false;
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure) {
         fofc_(m,k,j,i) = true;
         sumd++;  // use dfloor as counter for when either is true
       }
     } else {
+      if (count_de && !excised && !from_entropy && i >= is && i <= indcs.ie &&
+          j >= js && j <= indcs.je && k >= ks && k <= indcs.ke) ++sum_energy;
       if (dfloor_used) {sumd++;}
       if (efloor_used) {sume++;}
       if (vceiling_used) {sumv++;}
@@ -213,6 +237,20 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         cons(m,IM2,k,j,i) = u.my;
         cons(m,IM3,k,j,i) = u.mz;
         cons(m,IEN,k,j,i) = u.e;
+      } else if (from_entropy) {
+        HydCons1D recovered;
+        lte::SingleP2C_GRHyd(glower, gupper, w, eos, recovered);
+        cons(m,IEN,k,j,i) = recovered.e;
+      }
+
+      // The energy equation resets the adiabat. Entropy cells keep it even where a
+      // floor binds, so floors raise the pressure without adding entropy; a failed
+      // energy inversion keeps a valid scalar.
+      if (de_grid) {
+        if (!from_entropy && !(c2p_failure && valid_entropy)) {
+          entropy = lte::EntropyScalar(eos, w.d, w.e);
+        }
+        cons(m,scalar,k,j,i) = u.d * entropy;
       }
 
       // convert scalars (if any)
@@ -221,7 +259,7 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       }
     }
   }, Kokkos::Sum<int>(nfloord_), Kokkos::Sum<int>(nfloore_), Kokkos::Sum<int>(nceilv_),
-     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_));
+     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_), Kokkos::Sum<int>(nenergy));
 
   // store appropriate counters
   if (only_testfloors) {
@@ -231,6 +269,7 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     pmy_pack->pmesh->ecounter.neos_efloor += nfloore_;
     pmy_pack->pmesh->ecounter.neos_vceil  += nceilv_;
     pmy_pack->pmesh->ecounter.neos_fail   += nfail_;
+    pmy_pack->pmesh->ecounter.nde_energy += nenergy;
     pmy_pack->pmesh->ecounter.maxit_c2p = maxit_;
   }
 
