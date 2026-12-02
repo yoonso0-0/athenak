@@ -473,6 +473,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   de_delta = pin->GetOrAddReal("problem", "de_delta", 0.1);
   const std::string gradient =
       pin->GetOrAddString("problem", "de_gradient", "temperature");
+  const Real de_eta = pin->GetOrAddReal("problem", "de_eta", 0.0);
   const bool de_fallback = pin->GetOrAddBoolean("problem", "de_fallback", false);
   const int de_k = dual_energy ? 0 : -1;
   if (dual_energy) {
@@ -489,6 +490,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       Fatal("<problem>/de_delta must be finite and nonnegative.");
     if (phydro->nscalars < de_k + 1)
       Fatal("<problem>/dual_energy needs <hydro>/nscalars >= 1.");
+    if (!std::isfinite(de_eta))
+      Fatal("<problem>/de_eta must be finite.");
     if (!pmy_mesh_->three_d)
       Fatal("<problem>/dual_energy requires a 3D mesh.");
     if (pmy_mesh_->mb_indcs.ng < 4)
@@ -497,6 +500,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         user_srcs_func != DebrisShockFlag)
       Fatal("<problem>/dual_energy uses the user source-term hook.");
     phydro->peos->eos_data.de_scalar = de_k;
+    phydro->peos->eos_data.de_eta = de_eta;
     phydro->peos->eos_data.de_fallback = de_fallback;
     user_srcs = true;
     user_srcs_func = DebrisShockFlag;

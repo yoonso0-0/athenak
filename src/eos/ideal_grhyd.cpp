@@ -167,6 +167,17 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     if (valid_entropy && !flag(m,k,j,i)) {
       from_entropy = lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, w,
                                              dfloor_used, efloor_used, iter_used);
+      // Where e is not a small part of the normal-frame energy tau, the energy
+      // equation is accurate and conserves energy, so use it instead.
+      if (from_entropy && eos.de_eta > 0.0) {
+        const Real alpha = sqrt(-1.0/gupper[0][0]);
+        const Real tau = lte::GREnergyOffset(u, gupper, alpha) - u.e;
+        if (w.e > eos.de_eta*tau) {
+          from_entropy = false;
+          dfloor_used = false;
+          efloor_used = false;
+        }
+      }
     }
     if (!excised) {
       if (!from_entropy && eos.is_lte_gas_rad) {

@@ -86,7 +86,7 @@ def initial_state(case, gamma, ideal):
         rho[X >= 0] = 0.125
         temperature = np.where(X < 0, 2e-4, 3e-5)
         v[:] = 0
-    elif case == "contact":
+    elif case in ("contact", "cold"):
         # A gas-dominated and a radiation-dominated state in pressure balance.
         rho = np.where(X < 0, 10.0, 0.01)
         pressure = 1e-4
@@ -118,6 +118,10 @@ def initial_state(case, gamma, ideal):
     else:
         scalar = np.log(temperature)/(gamma - 1) - np.log(rho) + 4*er/(3*rho*temperature)
     u[5] = u[0] * scalar
+    if case == "cold":
+        # Energy of the same flow with no internal energy: energy recovery floors
+        # everywhere, while the scalar still carries the hot adiabat.
+        u[4] = -(lor**2*v2 * rho * lor / (lor+1))
     return u, scalar
 
 
@@ -172,6 +176,11 @@ def check(directory, exe, baseline, pool):
     corrected_run = evolve("corrected", "fofc", extra=["hydro/dfloor=0.99999", "time/nlim=2"])
     floor_run = evolve("floor", "exp", extra=["time/nlim=3", "hydro/pfloor=0.002"])
     contact_run = evolve("contact", "contact", extra=["time/nlim=1", "time/integrator=rk1"])
+    hot_run = evolve("hot", "contact", extra=["time/nlim=1", "time/integrator=rk1",
+                                              "problem/de_eta=1e-3"])
+    cold_runs = {fallback: evolve("cold_" + fallback, "cold", extra=[
+        "time/nlim=1", "time/integrator=rk1", "problem/de_eta=1e-3",
+        "problem/de_fallback=" + fallback]) for fallback in ("false", "true")}
 
     for eos, (a, b) in baselines.items():
         original = conserved(checkpoint(a.result()))
@@ -225,6 +234,18 @@ def check(directory, exe, baseline, pool):
     # A restart keeps the scalar, so no cell uses the energy equation.
     assert events[-1, -1] == 0
     print("initial pressure-balanced contact passed the shock detector", flush=True)
+    hot, _ = hot_run.result()
+    events = np.loadtxt(directory / "hot/debris.log", ndmin=2)
+    # At rest e/tau ~ 1: de_eta sends every active cell to the energy equation.
+    assert events[-1, -1] > 0 and events[-1, -1] % (NX*NT*NT) == 0
+    print("de_eta: hot cells use the energy equation", int(events[-1, -1]), flush=True)
+    cold = {k: future.result()[0]["eint"] / hot["eint"] for k, future in cold_runs.items()}
+    # Energy recovery floors every cell of the cold state. Without de_fallback the gas
+    # stays on the floor; with it the carried entropy restores the hot run's state.
+    assert np.all(cold["false"] < 1e-10)
+    np.testing.assert_allclose(cold["true"], 1.0, rtol=1e-12, atol=0)
+    print("de_fallback: floored energy recovery restored from the scalar; without it",
+          "e/e_hot <", cold["false"].max(), flush=True)
 
     shock, _ = shock_run.result()
     reference, _ = reference_run.result()

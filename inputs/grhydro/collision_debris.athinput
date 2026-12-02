@@ -74,6 +74,9 @@ gamma_max   = 20.0       # Enable ceiling on Lorentz factor
 dual_energy   = false             # reserve scalar 0 for the advected adiabat
 de_delta      = 0.1               # relative total-pressure jump in compressing cells
 de_gradient   = temperature       # also need grad(rho) along grad(T); pressure or none
+de_eta        = 0.0               # UNTESTED: unflagged cells with e > de_eta*tau use the
+                                  # energy equation (tau = normal-frame energy minus D);
+                                  # 0 = off. Candidates 3e-4, 1e-3, 1e-2 (core: e/tau ~ 1e-4)
 de_fallback   = false             # failed or energy-floored energy recovery uses the
                                   # carried entropy instead, if that succeeds
 # Collision parameters (required unless a default is noted)
