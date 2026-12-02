@@ -96,6 +96,8 @@ void DebrisShockFlag(Mesh *pm, const Real bdt);
 Real de_delta = 0.1;
 enum DeGradient {kNoGradient, kPressureGradient, kTemperatureGradient};
 int de_gradient = kTemperatureGradient;
+// The flag is set once per step, at its first stage; this is the step's ncycle.
+int de_flag_cycle = -1;
 
 // Equatorial fold of the flux surfaces: +1 (-1) maps every point onto the
 // upper (lower) half-domain by reflection through z = 0; 0 means no fold.
@@ -1295,11 +1297,15 @@ bool ShockCompression(const DvceArray5D<Real> &w, const int m, const int k,
 //----------------------------------------------------------------------------------------
 //! \fn void DebrisShockFlag()
 //! \brief User source-term hook for the shock-flagged entropy scheme: sets
-//! Hydro::de_eneq (energy equation in ConsToPrim) from the stage-start
-//! primitives w0. A cell is flagged if it or one of its face neighbours
-//! satisfies ShockCompression. The flag is set on the whole array including
-//! ghost zones, which ConsToPrim also converts; the two outermost ghost layers
-//! (no room for the stencil) use the energy equation. Adds no source term.
+//! Hydro::de_eneq (energy equation in ConsToPrim) once per step, at its first
+//! stage, from the step-start primitives w0, and holds it through the step. (A
+//! stage's E - E_kin misses the kinetic energy of the stage's velocity change;
+//! that error cancels over a whole step, not where a cell switches between
+//! stages.) A cell is flagged if it or one of its face neighbours satisfies
+//! ShockCompression. The flag is set on the whole array including ghost zones,
+//! which ConsToPrim also converts; the two outermost ghost layers, with no room
+//! for the stencil, copy the flag of the nearest cell that has it. Adds no
+//! source term.
 
 void DebrisShockFlag(Mesh *pm, const Real bdt) {
   (void)bdt;
@@ -1309,36 +1315,38 @@ void DebrisShockFlag(Mesh *pm, const Real bdt) {
   const int n2 = indcs.nx2 + 2 * indcs.ng;
   const int n3 = indcs.nx3 + 2 * indcs.ng;
   const int nmb = pmbp->nmb_thispack;
-  auto &w0 = pmbp->phydro->w0;
   auto &flag = pmbp->phydro->de_eneq;
-  auto &size = pmbp->pmb->mb_size;
-  const auto eos = pmbp->phydro->peos->eos_data;
   auto candidate = pmbp->phydro->de_candidate;
-  const Real dlim = 1.0 + de_delta;
-  const int gradient = de_gradient;
-  par_for(
-      "debris_shock_candidates", DevExeSpace(), 0, nmb - 1, 1, n3 - 2, 1,
-      n2 - 2, 1, n1 - 2, KOKKOS_LAMBDA(int m, int k, int j, int i) {
-        const Real h1 = 0.5 / size.d_view(m).dx1;
-        const Real h2 = 0.5 / size.d_view(m).dx2;
-        const Real h3 = 0.5 / size.d_view(m).dx3;
-        candidate(m, k, j, i) =
-            ShockCompression(w0, m, k, j, i, h1, h2, h3, dlim, gradient, eos);
-      });
-  par_for(
-      "debris_shock_flag", DevExeSpace(), 0, nmb - 1, 0, n3 - 1, 0, n2 - 1, 0,
-      n1 - 1,
-      KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
-        if (i < 2 || i > n1 - 3 || j < 2 || j > n2 - 3 || k < 2 || k > n3 - 3) {
-          flag(m, k, j, i) = true;
-          return;
-        }
-        flag(m, k, j, i) =
-            candidate(m, k, j, i) || candidate(m, k, j, i - 1) ||
-            candidate(m, k, j, i + 1) || candidate(m, k, j - 1, i) ||
-            candidate(m, k, j + 1, i) || candidate(m, k - 1, j, i) ||
-            candidate(m, k + 1, j, i);
-      });
+  if (pm->ncycle != de_flag_cycle) {
+    de_flag_cycle = pm->ncycle;
+    auto &w0 = pmbp->phydro->w0;
+    auto &size = pmbp->pmb->mb_size;
+    const auto eos = pmbp->phydro->peos->eos_data;
+    const Real dlim = 1.0 + de_delta;
+    const int gradient = de_gradient;
+    par_for(
+        "debris_shock_candidates", DevExeSpace(), 0, nmb - 1, 1, n3 - 2, 1,
+        n2 - 2, 1, n1 - 2, KOKKOS_LAMBDA(int m, int k, int j, int i) {
+          const Real h1 = 0.5 / size.d_view(m).dx1;
+          const Real h2 = 0.5 / size.d_view(m).dx2;
+          const Real h3 = 0.5 / size.d_view(m).dx3;
+          candidate(m, k, j, i) =
+              ShockCompression(w0, m, k, j, i, h1, h2, h3, dlim, gradient, eos);
+        });
+    par_for(
+        "debris_shock_flag", DevExeSpace(), 0, nmb - 1, 0, n3 - 1, 0, n2 - 1, 0,
+        n1 - 1,
+        KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+          const int ic = i < 2 ? 2 : (i > n1 - 3 ? n1 - 3 : i);
+          const int jc = j < 2 ? 2 : (j > n2 - 3 ? n2 - 3 : j);
+          const int kc = k < 2 ? 2 : (k > n3 - 3 ? n3 - 3 : k);
+          flag(m, k, j, i) =
+              candidate(m, kc, jc, ic) || candidate(m, kc, jc, ic - 1) ||
+              candidate(m, kc, jc, ic + 1) || candidate(m, kc, jc - 1, ic) ||
+              candidate(m, kc, jc + 1, ic) || candidate(m, kc - 1, jc, ic) ||
+              candidate(m, kc + 1, jc, ic);
+        });
+  }
 }
 
 } // namespace
