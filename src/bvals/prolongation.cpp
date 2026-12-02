@@ -16,6 +16,8 @@
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/nghbr_index.hpp"
+#include "eos/eos.hpp"
+#include "hydro/hydro.hpp"
 #include "bvals.hpp"
 #include "mesh/prolongation.hpp" // implements prolongation operators
 #include "mesh/restriction.hpp" // implements restriction operators
@@ -492,6 +494,12 @@ void MeshBoundaryValuesCC::ProlongateCC(DvceArray5D<Real> &a, DvceArray5D<Real> 
   auto &nx3 = indcs.nx3;
   auto& prolong_2nd = pmy_pack->pmesh->pmr->weights.prolong_2nd;
   auto& prolong_4th = pmy_pack->pmesh->pmr->weights.prolong_4th;
+  // GR hydro dual energy: prolongate the conserved entropy scalar D*s as s times D
+  int ratio_v = -1;
+  if (pmy_pack->phydro != nullptr && a.data() == pmy_pack->phydro->u0.data() &&
+      pmy_pack->phydro->peos->eos_data.de_scalar >= 0) {
+    ratio_v = pmy_pack->phydro->nhydro + pmy_pack->phydro->peos->eos_data.de_scalar;
+  }
 
   // Outer loop over (# of MeshBlocks)*(# of buffers)*(# of variables)
   Kokkos::TeamPolicy<> policy(DevExeSpace(), nmnv, Kokkos::AUTO);
@@ -529,7 +537,9 @@ void MeshBoundaryValuesCC::ProlongateCC(DvceArray5D<Real> &a, DvceArray5D<Real> 
         int fj = (j - indcs.cjs)*2 + indcs.js;
         int fk = (k - indcs.cks)*2 + indcs.ks;
         // call inlined prolongation operator for CC variables
-        if (!is_z4c) {
+        if (v == ratio_v) {
+          ProlongCCRatio(m,v,IDN,k,j,i,fk,fj,fi,multi_d,three_d,ca,a);
+        } else if (!is_z4c) {
           ProlongCC(m,v,k,j,i,fk,fj,fi,multi_d,three_d,ca,a);
         } else {
           switch (indcs.ng) {
