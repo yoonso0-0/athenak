@@ -216,13 +216,14 @@ def check(directory, exe, baseline, pool):
 
     floor_run.result()
     floor_count = np.loadtxt(directory / "floor/debris.log", ndmin=2)[-1, 7]
-    assert floor_count > 0
+    # Entropy cells skip the energy-floor test; a restart keeps them unflagged.
+    assert floor_count == 0
     print("FOFC marks with the energy-floor exemption", int(floor_count), flush=True)
 
     contact_run.result()
     events = np.loadtxt(directory / "contact/debris.log", ndmin=2)
-    # All active cells use the conservative recovery once on restart.
-    assert events[-1, -1] == NX*NT*NT
+    # A restart keeps the scalar, so no cell uses the energy equation.
+    assert events[-1, -1] == 0
     print("initial pressure-balanced contact passed the shock detector", flush=True)
 
     shock, _ = shock_run.result()

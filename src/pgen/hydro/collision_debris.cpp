@@ -503,7 +503,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     const int n3 = ic.nx3 + 2*ic.ng, n2 = ic.nx2 + 2*ic.ng, n1 = ic.nx1 + 2*ic.ng;
     Kokkos::realloc(phydro->de_eneq, nmb, n3, n2, n1);
     Kokkos::realloc(phydro->de_candidate, nmb, n3, n2, n1);
-    Kokkos::deep_copy(phydro->de_eneq, true);  // energy equation until first flagging
+    // Until the first flagging: a new run starts on the energy equation, which
+    // sets the scalar from the initial state. A restart keeps the scalar it
+    // read: the energy equation would recompute it from E, magnifying round-off
+    // by E/e.
+    Kokkos::deep_copy(phydro->de_eneq, !restart);
   }
 
   if (restart)
