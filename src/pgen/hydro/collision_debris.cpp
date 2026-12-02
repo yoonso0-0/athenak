@@ -98,6 +98,9 @@ enum DeGradient {kNoGradient, kPressureGradient, kTemperatureGradient};
 int de_gradient = kTemperatureGradient;
 // The flag is set once per step, at its first stage; this is the step's ncycle.
 int de_flag_cycle = -1;
+// <problem>/de_diagnostic: scalar 1 carries the shock-test bits
+// (DebrisShockFlag).
+bool de_diagnostic = false;
 
 // Equatorial fold of the flux surfaces: +1 (-1) maps every point onto the
 // upper (lower) half-domain by reflection through z = 0; 0 means no fold.
@@ -475,6 +478,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddString("problem", "de_gradient", "temperature");
   const Real de_eta = pin->GetOrAddReal("problem", "de_eta", 0.0);
   const bool de_fallback = pin->GetOrAddBoolean("problem", "de_fallback", false);
+  de_diagnostic = pin->GetOrAddBoolean("problem", "de_diagnostic", false);
   const int de_k = dual_energy ? 0 : -1;
   if (dual_energy) {
     if (gradient == "none") {
@@ -490,6 +494,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       Fatal("<problem>/de_delta must be finite and nonnegative.");
     if (phydro->nscalars < de_k + 1)
       Fatal("<problem>/dual_energy needs <hydro>/nscalars >= 1.");
+    if (de_diagnostic && phydro->nscalars < de_k + 2)
+      Fatal("<problem>/de_diagnostic needs <hydro>/nscalars >= 2.");
     if (!std::isfinite(de_eta))
       Fatal("<problem>/de_eta must be finite.");
     if (!pmy_mesh_->three_d)
@@ -1299,6 +1305,86 @@ bool ShockCompression(const DvceArray5D<Real> &w, const int m, const int k,
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn int SupersonicTests()
+//! \brief Diagnostic only (<problem>/de_diagnostic): the two shock tests of the
+//! athenak-transients dual-energy scheme, for comparison with ShockCompression.
+//! Bit 2: the cell converges faster than sound across its own stencil,
+//! [sum_d (v_d(-1) - v_d(+1))]^2 > c_s^2. Bit 3: gas flows into the steady
+//! structure the cell sits in faster than M_c c_s: along each axis that
+//! converges across both stencil pairs, the structure moves at s = [rho
+//! v]/[rho] between the cells two off, the inflow is the largest |v - s| in the
+//! stencil, measured in M_c c_s of that cell, M_c = q + sqrt(q^2 + 1), q =
+//! (Gamma_1 + 1)/4, and the squares are summed over the axes. Velocities are
+//! u^i/W with W = sqrt(1 + |u|^2) (flat metric), so in Kerr-Schild they are
+//! approximate.
+
+KOKKOS_INLINE_FUNCTION
+Real FlatVelocity(const DvceArray5D<Real> &w, const int m, const int k,
+                  const int j, const int i, const int d) {
+  const Real ux = w(m, IVX, k, j, i), uy = w(m, IVY, k, j, i),
+             uz = w(m, IVZ, k, j, i);
+  return w(m, IVX + d, k, j, i) / sqrt(1.0 + ux * ux + uy * uy + uz * uz);
+}
+
+KOKKOS_INLINE_FUNCTION
+int SupersonicTests(const DvceArray5D<Real> &w, const int m, const int k,
+                    const int j, const int i, const EOS_Data &eos) {
+  const int di[3] = {1, 0, 0}, dj[3] = {0, 1, 0}, dk[3] = {0, 0, 1};
+  int bits = 0;
+  Real conv = 0.0;
+  for (int d = 0; d < 3; ++d) {
+    conv += FlatVelocity(w, m, k - dk[d], j - dj[d], i - di[d], d) -
+            FlatVelocity(w, m, k + dk[d], j + dj[d], i + di[d], d);
+  }
+  const auto centre =
+      lte::Thermodynamics(eos, w(m, IDN, k, j, i), w(m, IEN, k, j, i));
+  if (conv > 0.0 && conv * conv > centre.sound_speed_sq)
+    bits |= 4;
+
+  Real ratio2 = 0.0;
+  for (int d = 0; d < 3; ++d) {
+    Real rho[5], vel[5];
+    for (int o = 0; o < 5; ++o) {
+      const int kk = k + (o - 2) * dk[d], jj = j + (o - 2) * dj[d],
+                ii = i + (o - 2) * di[d];
+      rho[o] = w(m, IDN, kk, jj, ii);
+      vel[o] = FlatVelocity(w, m, kk, jj, ii, d);
+    }
+    // the axis converges across both stencil pairs
+    if (!(vel[1] > vel[3] && vel[0] > vel[4]))
+      continue;
+    const Real drho = rho[0] - rho[4];
+    const Real rounding = 2.0 * std::numeric_limits<Real>::epsilon() *
+                          (fabs(rho[0] * vel[0]) + fabs(rho[4] * vel[4]));
+    if (!(fabs(drho) * 0.1 * sqrt(centre.sound_speed_sq) > rounding))
+      continue;
+    const Real s = (rho[0] * vel[0] - rho[4] * vel[4]) / drho;
+    // inflow: the largest |v - s| over the stencil (the upstream-most gas)
+    Real inflow = 0.0;
+    int up = 0;
+    for (int o = 0; o < 5; ++o) {
+      if (o != 2 && fabs(vel[o] - s) > inflow) {
+        inflow = fabs(vel[o] - s);
+        up = o;
+      }
+    }
+    const int ku = k + (up - 2) * dk[d], ju = j + (up - 2) * dj[d],
+              iu = i + (up - 2) * di[d];
+    const auto st =
+        lte::Thermodynamics(eos, w(m, IDN, ku, ju, iu), w(m, IEN, ku, ju, iu));
+    if (!(st.pressure > 0.0 && st.sound_speed_sq > 0.0))
+      continue;
+    const Real gamma1 = st.sound_speed_sq * st.enthalpy / st.pressure;
+    const Real q = 0.25 * (gamma1 + 1.0);
+    const Real mach = q + sqrt(q * q + 1.0);
+    ratio2 += SQR(inflow) / (mach * mach * st.sound_speed_sq);
+  }
+  if (ratio2 > 1.0)
+    bits |= 8;
+  return bits;
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn void DebrisShockFlag()
 //! \brief User source-term hook for the shock-flagged entropy scheme: sets
 //! Hydro::de_eneq (energy equation in ConsToPrim) once per step, at its first
@@ -1310,6 +1396,9 @@ bool ShockCompression(const DvceArray5D<Real> &w, const int m, const int k,
 //! which ConsToPrim also converts; the two outermost ghost layers, with no room
 //! for the stencil, copy the flag of the nearest cell that has it. Adds no
 //! source term.
+//! With <problem>/de_diagnostic, scalar 1 holds at every stage the sum of
+//! 1 (flagged), 2 (ShockCompression before widening), and 4 and 8 (the tests of
+//! SupersonicTests).
 
 void DebrisShockFlag(Mesh *pm, const Real bdt) {
   (void)bdt;
@@ -1321,6 +1410,7 @@ void DebrisShockFlag(Mesh *pm, const Real bdt) {
   const int nmb = pmbp->nmb_thispack;
   auto &flag = pmbp->phydro->de_eneq;
   auto candidate = pmbp->phydro->de_candidate;
+  const bool diagnostic = de_diagnostic;
   if (pm->ncycle != de_flag_cycle) {
     de_flag_cycle = pm->ncycle;
     auto &w0 = pmbp->phydro->w0;
@@ -1334,8 +1424,15 @@ void DebrisShockFlag(Mesh *pm, const Real bdt) {
           const Real h1 = 0.5 / size.d_view(m).dx1;
           const Real h2 = 0.5 / size.d_view(m).dx2;
           const Real h3 = 0.5 / size.d_view(m).dx3;
-          candidate(m, k, j, i) =
-              ShockCompression(w0, m, k, j, i, h1, h2, h3, dlim, gradient, eos);
+          int bits =
+              ShockCompression(w0, m, k, j, i, h1, h2, h3, dlim, gradient, eos)
+                  ? 1
+                  : 0;
+          if (diagnostic && i >= 2 && i <= n1 - 3 && j >= 2 && j <= n2 - 3 &&
+              k >= 2 && k <= n3 - 3) {
+            bits |= SupersonicTests(w0, m, k, j, i, eos);
+          }
+          candidate(m, k, j, i) = bits;
         });
     par_for(
         "debris_shock_flag", DevExeSpace(), 0, nmb - 1, 0, n3 - 1, 0, n2 - 1, 0,
@@ -1345,10 +1442,29 @@ void DebrisShockFlag(Mesh *pm, const Real bdt) {
           const int jc = j < 2 ? 2 : (j > n2 - 3 ? n2 - 3 : j);
           const int kc = k < 2 ? 2 : (k > n3 - 3 ? n3 - 3 : k);
           flag(m, k, j, i) =
-              candidate(m, kc, jc, ic) || candidate(m, kc, jc, ic - 1) ||
-              candidate(m, kc, jc, ic + 1) || candidate(m, kc, jc - 1, ic) ||
-              candidate(m, kc, jc + 1, ic) || candidate(m, kc - 1, jc, ic) ||
-              candidate(m, kc + 1, jc, ic);
+              ((candidate(m, kc, jc, ic) | candidate(m, kc, jc, ic - 1) |
+                candidate(m, kc, jc, ic + 1) | candidate(m, kc, jc - 1, ic) |
+                candidate(m, kc, jc + 1, ic) | candidate(m, kc - 1, jc, ic) |
+                candidate(m, kc + 1, jc, ic)) &
+               1) != 0;
+        });
+  }
+  if (diagnostic) {
+    // Written into the updated conserved state before this stage's ConsToPrim,
+    // so the primitive holds the code exactly (except where a density floor
+    // binds).
+    auto &u0 = pmbp->phydro->u0;
+    const int slot = pmbp->phydro->nhydro + 1;
+    par_for(
+        "debris_shock_diagnostic", DevExeSpace(), 0, nmb - 1, 0, n3 - 1, 0,
+        n2 - 1, 0, n1 - 1,
+        KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+          const bool inner = i >= 1 && i <= n1 - 2 && j >= 1 && j <= n2 - 2 &&
+                             k >= 1 && k <= n3 - 2;
+          const int bits = inner ? candidate(m, k, j, i) : 0;
+          const Real code =
+              (flag(m, k, j, i) ? 1 : 0) + 2 * (bits & 1) + (bits & 12);
+          u0(m, slot, k, j, i) = u0(m, IDN, k, j, i) * code;
         });
   }
 }
