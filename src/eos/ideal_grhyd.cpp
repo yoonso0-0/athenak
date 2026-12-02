@@ -266,11 +266,15 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         cons(m,IEN,k,j,i) = recovered.e;
       }
 
-      // The energy equation resets the adiabat. Entropy cells keep it even where a
-      // floor binds, so floors raise the pressure without adding entropy; a failed
-      // energy inversion keeps a valid scalar.
+      // The energy equation resets the adiabat, but only at the last stage of a
+      // step: an earlier stage's e = E - E_kin misses the kinetic energy of that
+      // stage's velocity change, an error that cancels only over the whole step.
+      // Entropy cells keep the adiabat even where a floor binds, so floors raise
+      // the pressure without adding entropy; a failed energy inversion keeps a
+      // valid scalar.
       if (de_grid) {
-        if (!from_entropy && !(c2p_failure && valid_entropy)) {
+        if (!from_entropy && !(c2p_failure && valid_entropy) &&
+            (eos.de_last_stage || !valid_entropy)) {
           entropy = lte::EntropyScalar(eos, w.d, w.e);
         }
         cons(m,scalar,k,j,i) = u.d * entropy;
