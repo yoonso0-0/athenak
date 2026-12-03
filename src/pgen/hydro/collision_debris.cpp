@@ -471,6 +471,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   de_delta = pin->GetOrAddReal("problem", "de_delta", 0.1);
   const std::string gradient =
       pin->GetOrAddString("problem", "de_gradient", "temperature");
+  const bool de_fallback = pin->GetOrAddBoolean("problem", "de_fallback", false);
   const int de_k = dual_energy ? 0 : -1;
   if (dual_energy) {
     if (gradient == "none") {
@@ -494,6 +495,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         user_srcs_func != DebrisShockFlag)
       Fatal("<problem>/dual_energy uses the user source-term hook.");
     phydro->peos->eos_data.de_scalar = de_k;
+    phydro->peos->eos_data.de_fallback = de_fallback;
     user_srcs = true;
     user_srcs_func = DebrisShockFlag;
     const auto &ic = pmy_mesh_->mb_indcs;

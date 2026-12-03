@@ -74,6 +74,8 @@ gamma_max   = 20.0       # Enable ceiling on Lorentz factor
 dual_energy   = false             # reserve scalar 0 for the advected adiabat
 de_delta      = 0.1               # relative total-pressure jump in compressing cells
 de_gradient   = temperature       # also need grad(rho) along grad(T); pressure or none
+de_fallback   = false             # failed or energy-floored energy recovery uses the
+                                  # carried entropy instead, if that succeeds
 # Collision parameters (required unless a default is noted)
 smbh_mass     = 1.0e6             # SMBH mass [M_sun]; sets r_g and t_g
 t_minus_tcoll = 1.0               # time since the collision at t=0 [days]; must be > 0

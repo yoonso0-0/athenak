@@ -138,6 +138,7 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     HydPrim1D w;
     bool dfloor_used=false, efloor_used=false;
     bool vceiling_used=false, c2p_failure=false;
+    bool fallback_fail=false, fallback_floor=false;
     int iter_used=0;
 
     // Only execute cons2prim if outside excised region
@@ -183,6 +184,28 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                              dfloor_used, efloor_used, c2p_failure, iter_used);
       }
 
+      // Fallback (de_fallback): where energy recovery failed or hit the energy floor,
+      // recover from the carried entropy instead, if that succeeds and, for a floor
+      // event, stays above the floor. The cell then keeps its scalar. The event
+      // still counts as a failure or energy-floor event.
+      if (!from_entropy && valid_entropy && eos.de_fallback &&
+          (c2p_failure || efloor_used)) {
+        HydPrim1D ws;
+        bool dfloor_s = false, efloor_s = false;
+        int iter_s = 0;
+        if (lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, ws,
+                                    dfloor_s, efloor_s, iter_s) &&
+            (c2p_failure || !efloor_s)) {
+          fallback_fail = c2p_failure;
+          fallback_floor = !c2p_failure;
+          w = ws;
+          dfloor_used = dfloor_s;
+          efloor_used = efloor_s;
+          c2p_failure = false;
+          from_entropy = true;
+        }
+      }
+
       // apply velocity ceiling if necessary
       Real tmp = glower[1][1]*SQR(w.vx)
                + glower[2][2]*SQR(w.vy)
@@ -213,9 +236,9 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       if (count_de && !excised && !from_entropy && i >= is && i <= indcs.ie &&
           j >= js && j <= indcs.je && k >= ks && k <= indcs.ke) ++sum_energy;
       if (dfloor_used) {sumd++;}
-      if (efloor_used) {sume++;}
+      if (efloor_used || fallback_floor) {sume++;}
       if (vceiling_used) {sumv++;}
-      if (c2p_failure) {sumf++;}
+      if (c2p_failure || fallback_fail) {sumf++;}
       max_it = (iter_used > max_it) ? iter_used : max_it;
 
       // store primitive state in 3D array
