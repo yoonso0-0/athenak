@@ -47,6 +47,7 @@ void EventLogOutput::LoadOutputData(Mesh *pm) {
   int* pmaxit  = &(pm->ecounter.maxit_c2p);
   std::int64_t* pfofc = &(pm->ecounter.nfofc);
   std::int64_t* pde_energy = &(pm->ecounter.nde_energy);
+  std::int64_t* pde_fallback = &(pm->ecounter.nde_fallback);
   MPI_Allreduce(MPI_IN_PLACE, pdfloor, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pefloor, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, ptfloor, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -55,11 +56,13 @@ void EventLogOutput::LoadOutputData(Mesh *pm) {
   MPI_Allreduce(MPI_IN_PLACE, pmaxit,  1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pfofc,   1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pde_energy, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, pde_fallback, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
 #endif
 
   // check if there is any data to be written
   no_output = true;
-  if (pm->ecounter.nde_energy > 0 || pm->ecounter.neos_dfloor > 0 ||
+  if (pm->ecounter.nde_energy > 0 || pm->ecounter.nde_fallback > 0 ||
+      pm->ecounter.neos_dfloor > 0 ||
       pm->ecounter.neos_efloor > 0 ||
       pm->ecounter.neos_tfloor > 0 ||
       pm->ecounter.neos_vceil  > 0 ||
@@ -95,6 +98,7 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
 
     auto *hydro = pm->pmb_pack->phydro;
     const bool dual_energy = hydro && hydro->peos->eos_data.de_scalar >= 0;
+    const bool de_fallback = dual_energy && hydro->peos->eos_data.de_fallback;
 
     // Write header, if it has not been written already
     if (!(header_written)) {
@@ -102,6 +106,7 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       std::fprintf(pfile,"#  cycle eos_dfloor eos_efloor eos_tfloor eos_vceil");
       std::fprintf(pfile," eos_fail c2p_it fofc");
       if (dual_energy) std::fprintf(pfile, " de_energy");
+      if (de_fallback) std::fprintf(pfile, " de_fallback");
       std::fprintf(pfile,"\n");  // terminate line
       header_written = true;
     }
@@ -117,6 +122,7 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       std::fprintf(pfile, " %6d", pm->ecounter.maxit_c2p);
       std::fprintf(pfile, " %8" PRId64, pm->ecounter.nfofc);
       if (dual_energy) std::fprintf(pfile, " %8" PRId64, pm->ecounter.nde_energy);
+      if (de_fallback) std::fprintf(pfile, " %8" PRId64, pm->ecounter.nde_fallback);
       std::fprintf(pfile,"\n"); // terminate line
     }
     std::fclose(pfile);
@@ -131,6 +137,7 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   pm->ecounter.maxit_c2p = 0;
   pm->ecounter.nfofc = 0;
   pm->ecounter.nde_energy = 0;
+  pm->ecounter.nde_fallback = 0;
 
   // increment output time, clean up
   if (out_params.last_time < 0.0) {

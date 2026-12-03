@@ -296,6 +296,10 @@ class HistoryOutput : public BaseTypeOutput {
   void LoadMHDHistoryData(HistoryData *pdata, Mesh *pm);
   void LoadZ4cHistoryData(HistoryData *pdata, Mesh *pm);
   void WriteOutputFile(Mesh *pm, ParameterInput *pin) override;
+
+ private:
+  // GR hydro ledger (Mesh::ecounter) at this output's last row, on this rank
+  Real ledger_written_[3] = {0.0, 0.0, 0.0};
 };
 
 //----------------------------------------------------------------------------------------

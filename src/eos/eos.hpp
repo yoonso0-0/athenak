@@ -37,6 +37,7 @@ struct EOS_Data {
   int de_scalar = -1;  // passive entropy scalar for shock-flagged GR hydro
   Real de_eta = 0.0;   // unflagged cells with e > de_eta*tau use energy (off if <= 0)
   bool de_fallback = false;  // failed or energy-floored energy recovery uses entropy
+  bool de_donor = false;  // entropy flux takes the donor cell's value on every face
   bool de_last_stage = true;  // set by Hydro::ConToPrim; the scalar resets only then
   Real arad = 0.0;    // LTE photon energy density / theta^4, theta = k_B*T/(mu*m_u*c^2)
 

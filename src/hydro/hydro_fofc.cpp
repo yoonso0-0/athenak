@@ -51,6 +51,21 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
     auto &u0_ = u0;
     auto &u1_ = u1;
     auto &utest_ = utest;
+    auto &fofc_test = fofc;
+
+    // Drained-cell test (dual energy; athenak-transients' StageDrainsCell): the
+    // stage leaves a cell the remainder R = w D - (mass its six faces carry out),
+    // with w the weight of the state the fluxes were computed from (gam0 + gam1 at
+    // the first stage, where both registers hold it, gam0 later). For R < 0 the
+    // update of the entropy scalar extrapolates away from the values its
+    // neighbours hold, so the cell takes first-order faces, whose scalar flux is
+    // the donor cell's value. Reads only the mass flux. Skipped at a stage whose
+    // gam0 is not positive (no convex form). First pass only: a cell drained
+    // only after a neighbour's faces are replaced is not re-tested, since the
+    // flags are not exchanged between MeshBlocks.
+    const bool test_drain = peos->eos_data.de_scalar >= 0 &&
+                            (stage == 1 || gam0 > 0.0);
+    const Real drain_weight = (stage == 1) ? gam0 + gam1 : gam0;
 
     // Index bounds
     int il = is-1, iu = ie+1, jl = js, ju = je, kl = ks, ku = ke;
@@ -63,6 +78,20 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       Real dtodx1 = beta_dt/size.d_view(m).dx1;
       Real dtodx2 = beta_dt/size.d_view(m).dx2;
       Real dtodx3 = beta_dt/size.d_view(m).dx3;
+
+      if (test_drain) {
+        Real outflow = dtodx1*(fmax(flx1(m,IDN,k,j,i+1), 0.0) +
+                               fmax(-flx1(m,IDN,k,j,i), 0.0));
+        if (multi_d) {
+          outflow += dtodx2*(fmax(flx2(m,IDN,k,j+1,i), 0.0) +
+                             fmax(-flx2(m,IDN,k,j,i), 0.0));
+        }
+        if (three_d) {
+          outflow += dtodx3*(fmax(flx3(m,IDN,k+1,j,i), 0.0) +
+                             fmax(-flx3(m,IDN,k,j,i), 0.0));
+        }
+        if (drain_weight*u0_(m,IDN,k,j,i) < outflow) fofc_test(m,k,j,i) = true;
+      }
 
       // Estimate conserved variables
       for (int n=0; n<nhyd_; ++n) {

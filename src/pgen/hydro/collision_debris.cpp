@@ -478,6 +478,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddString("problem", "de_gradient", "temperature");
   const Real de_eta = pin->GetOrAddReal("problem", "de_eta", 0.0);
   const bool de_fallback = pin->GetOrAddBoolean("problem", "de_fallback", false);
+  const bool de_donor = pin->GetOrAddBoolean("problem", "de_donor", false);
   de_diagnostic = pin->GetOrAddBoolean("problem", "de_diagnostic", false);
   const int de_k = dual_energy ? 0 : -1;
   if (dual_energy) {
@@ -508,6 +509,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     phydro->peos->eos_data.de_scalar = de_k;
     phydro->peos->eos_data.de_eta = de_eta;
     phydro->peos->eos_data.de_fallback = de_fallback;
+    phydro->peos->eos_data.de_donor = de_donor;
     user_srcs = true;
     user_srcs_func = DebrisShockFlag;
     const auto &ic = pmy_mesh_->mb_indcs;

@@ -22,6 +22,7 @@
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/coordinates.hpp"
 #include "outputs.hpp"
 
 //----------------------------------------------------------------------------------------
@@ -177,6 +178,24 @@ void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
   // store data into hdata array
   for (int n=0; n<pdata->nhist; ++n) {
     pdata->hdata[n] = sum_this_mb.the_array[n];
+  }
+
+  // GR hydro ledger: the change of E and D made by rewrites of U in the recovery
+  // (floors, ceiling, failures, excision, entropy fallback) since this output's last
+  // row, and with dual energy the energy rewrite of entropy-recovered cells (de-E).
+  // Same measure as the mass and tot-E columns; summed over ranks like them.
+  if (pm->pmb_pack->pcoord->is_general_relativistic && has_energy) {
+    const bool dual_energy = eos_data.de_scalar >= 0;
+    const Real ledger[3] = {pm->ecounter.eos_floor_energy, pm->ecounter.eos_floor_mass,
+                            pm->ecounter.de_energy_change};
+    const char *labels[3] = {"floor-E", "floor-M", "de-E"};
+    const int nledger = dual_energy ? 3 : 2;
+    for (int l=0; l<nledger; ++l) {
+      pdata->label[pdata->nhist] = labels[l];
+      pdata->hdata[pdata->nhist] = ledger[l] - ledger_written_[l];
+      ledger_written_[l] = ledger[l];
+      pdata->nhist++;
+    }
   }
 
   return;

@@ -116,6 +116,11 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
   auto &w0_ = w0;
   auto wl_ = wl3d;
   auto wr_ = wr3d;
+  // de_donor (dual energy): the entropy scalar's flux is the mass flux times the
+  // donor cell's own value, the cell the mass leaves, on every face
+  // (athenak-transients' gas-entropy flux), not the reconstructed face value.
+  const int donor_n = (eos_.de_donor && eos_.de_scalar >= 0) ?
+      nhyd_ + eos_.de_scalar : -1;
 
   //------------------------------------------------------------------------------------
   // x1 direction
@@ -147,7 +152,11 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         0, nmb1, ks, ke, js, je, is, ie+1,
         KOKKOS_LAMBDA(int m, int k, int j, int i) {
           for (int n = nhyd_; n < nvars; ++n) {
-            if (flx1(m, IDN, k, j, i) >= 0.0) {
+            if (n == donor_n) {
+              const Real fd = flx1(m, IDN, k, j, i);
+              flx1(m, n, k, j, i) =
+                  fd * (fd >= 0.0 ? w0_(m, n, k, j, i-1) : w0_(m, n, k, j, i));
+            } else if (flx1(m, IDN, k, j, i) >= 0.0) {
               flx1(m, n, k, j, i) = flx1(m, IDN, k, j, i) * wl_(m, n, k, j, i);
             } else {
               flx1(m, n, k, j, i) = flx1(m, IDN, k, j, i) * wr_(m, n, k, j, i);
@@ -186,7 +195,11 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         0, nmb1, ks, ke, js, je+1, is, ie,
         KOKKOS_LAMBDA(int m, int k, int j, int i) {
           for (int n = nhyd_; n < nvars; ++n) {
-            if (flx2(m, IDN, k, j, i) >= 0.0) {
+            if (n == donor_n) {
+              const Real fd = flx2(m, IDN, k, j, i);
+              flx2(m, n, k, j, i) =
+                  fd * (fd >= 0.0 ? w0_(m, n, k, j-1, i) : w0_(m, n, k, j, i));
+            } else if (flx2(m, IDN, k, j, i) >= 0.0) {
               flx2(m, n, k, j, i) = flx2(m, IDN, k, j, i) * wl_(m, n, k, j, i);
             } else {
               flx2(m, n, k, j, i) = flx2(m, IDN, k, j, i) * wr_(m, n, k, j, i);
@@ -225,7 +238,11 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         0, nmb1, ks, ke+1, js, je, is, ie,
         KOKKOS_LAMBDA(int m, int k, int j, int i) {
           for (int n = nhyd_; n < nvars; ++n) {
-            if (flx3(m, IDN, k, j, i) >= 0.0) {
+            if (n == donor_n) {
+              const Real fd = flx3(m, IDN, k, j, i);
+              flx3(m, n, k, j, i) =
+                  fd * (fd >= 0.0 ? w0_(m, n, k-1, j, i) : w0_(m, n, k, j, i));
+            } else if (flx3(m, IDN, k, j, i) >= 0.0) {
               flx3(m, n, k, j, i) = flx3(m, IDN, k, j, i) * wl_(m, n, k, j, i);
             } else {
               flx3(m, n, k, j, i) = flx3(m, IDN, k, j, i) * wr_(m, n, k, j, i);

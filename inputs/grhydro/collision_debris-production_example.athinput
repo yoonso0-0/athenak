@@ -79,6 +79,8 @@ de_eta        = 0.0               # UNTESTED: unflagged cells with e > de_eta*ta
 de_diagnostic = false             # scalar 1 = shock-test bits; needs nscalars >= 2
 de_fallback   = false             # failed or energy-floored energy recovery uses the
                                   # carried entropy instead, if that succeeds
+de_donor      = false             # UNTESTED: scalar flux = mass flux x upwind
+                                  # cell's adiabat (donor cell)
 # Collision parameters (required unless a default is noted). The profile and
 # the u fits are described in collision_debris.athinput.
 smbh_mass     = 1.0e6             # SMBH mass [M_sun]; sets r_g and t_g

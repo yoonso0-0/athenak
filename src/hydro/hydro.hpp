@@ -126,6 +126,15 @@ class Hydro {
   DvceArray4D<int> de_candidate;  // shock tests before widening (bit 0); diagnostics
   DvceArray4D<bool> de_eneq;  // use conservative energy in shock cells
 
+  // Set by ConToPrim for the GR hydro recovery of u0 into w0 at a stage: a cell
+  // neither inversion solves keeps the primitives w0 holds (written by the last
+  // recovery on this mesh), and every rewrite of U is booked in the ledger
+  // (Mesh::ecounter) with the weight this stage's state has in the completed
+  // step. Outside a stage (start-up, restart, after AMR) w0 may not be the
+  // cell's own, so it is not kept.
+  bool c2p_keep_prims = false;
+  Real c2p_ledger_weight = 1.0;
+
   // following used for FOFC
   DvceArray4D<bool> fofc;  // flag for each cell to indicate if FOFC is needed
   bool use_fofc = false;   // flag to enable FOFC

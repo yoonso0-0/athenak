@@ -74,6 +74,12 @@ struct EventCounters {
   // region every step)
   std::int64_t nfofc, neos_dfloor, neos_efloor;
   std::int64_t nde_energy = 0;  // active cells recovered from energy in dual-energy runs
+  std::int64_t nde_fallback = 0;  // cells whose energy root was replaced by entropy
+  // GR hydro ledger of U rewrites in owned cells, volume-integrated like the history
+  // columns: floors, ceiling, failures, excision and the entropy fallback (energy,
+  // mass), and the energy rewrite of entropy-recovered cells (dual energy). Not reset
+  // by the event log; the history writes the change since its last row.
+  Real eos_floor_energy = 0.0, eos_floor_mass = 0.0, de_energy_change = 0.0;
   int neos_tfloor, neos_vceil, neos_fail, maxit_c2p;
   EventCounters() : nfofc(0), neos_dfloor(0), neos_efloor(0), neos_tfloor(0),
                     neos_vceil(0), neos_fail(0), maxit_c2p(0) {}

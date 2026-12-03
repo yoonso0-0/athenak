@@ -82,6 +82,15 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                        flag.extent(3) == cons.extent(4);
   const bool count_de = de_grid && cons.data() == pmy_pack->phydro->u0.data();
   const int scalar = nhyd + eos.de_scalar;
+  // The stage recovery of u0 into w0 (Hydro::c2p_keep_prims): a cell neither
+  // inversion solves keeps its last primitives, and every rewrite of U in an
+  // owned cell is booked in the ledger.
+  const bool main_state = !only_testfloors &&
+      cons.data() == pmy_pack->phydro->u0.data() &&
+      prim.data() == pmy_pack->phydro->w0.data();
+  const bool keep_prims = main_state && pmy_pack->phydro->c2p_keep_prims;
+  const bool book = main_state;
+  const Real ledger_weight = pmy_pack->phydro->c2p_ledger_weight;
   Real gm1 = eos_data.gamma - 1.0;
 
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
@@ -100,10 +109,12 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   const int nmkji = nmb*nkji;
 
   int nfloord_=0, nfloore_=0, nceilv_=0, nfail_=0, maxit_=0;
-  int nenergy = 0;
+  int nenergy = 0, nfallback = 0;
+  Real ledger_e = 0.0, ledger_d = 0.0, ledger_de = 0.0;
   Kokkos::parallel_reduce("grhyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
   KOKKOS_LAMBDA(const int &idx, int &sumd, int &sume, int &sumv, int &sumf, int &max_it,
-                int &sum_energy) {
+                int &sum_energy, int &sum_fallback, Real &sum_le, Real &sum_ld,
+                Real &sum_lde) {
     int m = (idx)/nkji;
     int k = (idx - m*nkji)/nji;
     int j = (idx - m*nkji - k*nji)/ni;
@@ -138,7 +149,9 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     HydPrim1D w;
     bool dfloor_used=false, efloor_used=false;
     bool vceiling_used=false, c2p_failure=false;
-    bool fallback_fail=false, fallback_floor=false;
+    // the energy root's events where the entropy fallback replaced it
+    bool fallback=false, fallback_fail=false, fallback_dfloor=false;
+    bool fallback_efloor=false;
     int iter_used=0;
 
     // Only execute cons2prim if outside excised region
@@ -180,9 +193,16 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       }
     }
     if (!excised) {
+      // The entropy fallback's tests of the energy root (de_fallback, LTE path):
+      // a root with no significant digit of eps, and KORAL's zero-floor verdict
+      // where a floor acted.
+      const bool fallback_tests = valid_entropy && eos.de_fallback;
+      bool eps_unresolved = false, floor_hot_failed = false;
       if (!from_entropy && eos.is_lte_gas_rad) {
         lte::SingleC2P_GRHyd(u, glower, gupper, eos, w,
-                            dfloor_used, efloor_used, c2p_failure, iter_used);
+                            dfloor_used, efloor_used, c2p_failure, iter_used,
+                            fallback_tests ? &eps_unresolved : nullptr,
+                            fallback_tests ? &floor_hot_failed : nullptr);
       } else if (!from_entropy) {
         // calculate SR conserved quantities
         HydCons1D u_sr;
@@ -195,25 +215,71 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                              dfloor_used, efloor_used, c2p_failure, iter_used);
       }
 
-      // Fallback (de_fallback): where energy recovery failed or hit the energy floor,
-      // recover from the carried entropy instead, if that succeeds and, for a floor
-      // event, stays above the floor. The cell then keeps its scalar. The event
-      // still counts as a failure or energy-floor event.
-      if (!from_entropy && valid_entropy && eos.de_fallback &&
-          (c2p_failure || efloor_used)) {
-        HydPrim1D ws;
-        bool dfloor_s = false, efloor_s = false;
-        int iter_s = 0;
-        if (lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, ws,
-                                    dfloor_s, efloor_s, iter_s) &&
-            (c2p_failure || !efloor_s)) {
-          fallback_fail = c2p_failure;
-          fallback_floor = !c2p_failure;
-          w = ws;
-          dfloor_used = dfloor_s;
-          efloor_used = efloor_s;
-          c2p_failure = false;
-          from_entropy = true;
+      // Fallback (de_fallback), KORAL's sequence after U2P_HOT as in
+      // athenak-transients: the energy root has failed if the inversion failed or
+      // is not finite, or, where a floor acted, if the cell's own state inverted
+      // with every floor at zero fails (lte::HotInversionFails). There, and where
+      // the root holds no significant digit of eps, the primitives come from the
+      // carried scalar (RecoverFromEntropy) under the ordinary floors. The cell then
+      // keeps its scalar, and the energy root's events still count. Where the
+      // entropy root fails too, a failed energy root is a failure (the cell keeps
+      // its last primitives, below) and a root that only lacks digits stays.
+      if (!from_entropy && fallback_tests) {
+        const bool hot_failed = c2p_failure || floor_hot_failed ||
+            !(Kokkos::isfinite(w.d) && Kokkos::isfinite(w.e) &&
+              Kokkos::isfinite(w.vx) && Kokkos::isfinite(w.vy) &&
+              Kokkos::isfinite(w.vz));
+        if (hot_failed || eps_unresolved) {
+          HydPrim1D ws;
+          bool dfloor_s = false, efloor_s = false;
+          int iter_s = 0;
+          if (lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, ws,
+                                      dfloor_s, efloor_s, iter_s)) {
+            fallback = true;
+            fallback_fail = c2p_failure;
+            fallback_dfloor = dfloor_used && !c2p_failure;
+            fallback_efloor = efloor_used && !c2p_failure;
+            w = ws;
+            dfloor_used = dfloor_s;
+            efloor_used = efloor_s;
+            c2p_failure = false;
+            from_entropy = true;
+          } else if (hot_failed && !c2p_failure) {
+            w.d = eos.dfloor;
+            w.vx = 0.0;
+            w.vy = 0.0;
+            w.vz = 0.0;
+            w.e = eos.is_lte_gas_rad ? lte::InternalEnergyFloor(eos, eos.dfloor) :
+                eos.IdealEintFloor(eos.dfloor);
+            c2p_failure = true;
+          }
+          iter_used = (iter_s > iter_used) ? iter_s : iter_used;
+        }
+      }
+
+      // A cell neither inversion solves keeps the primitives it last published
+      // (KORAL's no-fixup branch, as in athenak-transients), under the floors, and
+      // U is rebuilt from them below; the failure still counts. Only in the stage
+      // recovery of u0 into w0, and only where w0 holds a gas state.
+      if (c2p_failure && keep_prims) {
+        const Real rho_p = prim(m,IDN,k,j,i);
+        const Real e_p = prim(m,IEN,k,j,i);
+        const Real vx_p = prim(m,IVX,k,j,i);
+        const Real vy_p = prim(m,IVY,k,j,i);
+        const Real vz_p = prim(m,IVZ,k,j,i);
+        if (Kokkos::isfinite(rho_p) && rho_p > 0.0 && Kokkos::isfinite(e_p) &&
+            e_p > 0.0 && Kokkos::isfinite(vx_p) && Kokkos::isfinite(vy_p) &&
+            Kokkos::isfinite(vz_p)) {
+          w.d = fmax(rho_p, eos.dfloor);
+          dfloor_used = rho_p < eos.dfloor;
+          w.vx = vx_p;
+          w.vy = vy_p;
+          w.vz = vz_p;
+          const Real emin = eos.is_lte_gas_rad ? lte::InternalEnergyFloor(eos, w.d) :
+              fmax(eos.IdealEintFloor(w.d),
+                   eos.sfloor*pow(w.d, eos.gamma)/(eos.gamma - 1.0));
+          efloor_used = e_p < emin;
+          w.e = fmax(e_p, emin);
         }
       }
 
@@ -241,13 +307,17 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
           lte::ValidEntropy(eos, prim(m,scalar,k,j,i))) efloor_used = false;
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure) {
         fofc_(m,k,j,i) = true;
-        sumd++;  // use dfloor as counter for when either is true
       }
+      // use dfloor as counter for flagged cells, including those the FOFC
+      // predictor's drained-cell test flagged before this call
+      if (fofc_(m,k,j,i)) sumd++;
     } else {
-      if (count_de && !excised && !from_entropy && i >= is && i <= indcs.ie &&
-          j >= js && j <= indcs.je && k >= ks && k <= indcs.ke) ++sum_energy;
-      if (dfloor_used) {sumd++;}
-      if (efloor_used || fallback_floor) {sume++;}
+      const bool owned = i >= is && i <= indcs.ie && j >= js && j <= indcs.je &&
+                         k >= ks && k <= indcs.ke;
+      if (count_de && !excised && !from_entropy && owned) ++sum_energy;
+      if (fallback && owned) ++sum_fallback;
+      if (dfloor_used || fallback_dfloor) {sumd++;}
+      if (efloor_used || fallback_efloor) {sume++;}
       if (vceiling_used) {sumv++;}
       if (c2p_failure || fallback_fail) {sumf++;}
       max_it = (iter_used > max_it) ? iter_used : max_it;
@@ -259,13 +329,24 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       prim(m,IVZ,k,j,i) = w.vz;
       prim(m,IEN,k,j,i) = w.e;
 
+      // Ledger (athenak-transients' floor ledger): every rewrite of U in an owned
+      // cell of the stage recovery, volume-integrated and weighted by this stage's
+      // share of the completed step. Rebuilds after a floor, ceiling, failure,
+      // excision or the entropy fallback book their change of E and D; the energy
+      // rewrite of an ordinary entropy-recovered cell is booked separately.
+      const Real wvol = (book && owned) ? ledger_weight*size.d_view(m).dx1*
+          size.d_view(m).dx2*size.d_view(m).dx3 : 0.0;
+
       // reset conserved variables if floor, ceiling, failure, or excision encountered
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure || excised) {
+        const HydCons1D u_in = u;
         if (eos.is_lte_gas_rad) {
           lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
         } else {
           SingleP2C_IdealGRHyd(glower, gupper, w, eos.gamma, u);
         }
+        sum_le += wvol*(u.e - u_in.e);
+        sum_ld += wvol*(u.d - u_in.d);
         cons(m,IDN,k,j,i) = u.d;
         cons(m,IM1,k,j,i) = u.mx;
         cons(m,IM2,k,j,i) = u.my;
@@ -274,6 +355,11 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       } else if (from_entropy) {
         HydCons1D recovered;
         lte::SingleP2C_GRHyd(glower, gupper, w, eos, recovered);
+        if (fallback) {
+          sum_le += wvol*(recovered.e - u.e);
+        } else {
+          sum_lde += wvol*(recovered.e - u.e);
+        }
         cons(m,IEN,k,j,i) = recovered.e;
       }
 
@@ -297,7 +383,9 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       }
     }
   }, Kokkos::Sum<int>(nfloord_), Kokkos::Sum<int>(nfloore_), Kokkos::Sum<int>(nceilv_),
-     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_), Kokkos::Sum<int>(nenergy));
+     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_), Kokkos::Sum<int>(nenergy),
+     Kokkos::Sum<int>(nfallback), Kokkos::Sum<Real>(ledger_e),
+     Kokkos::Sum<Real>(ledger_d), Kokkos::Sum<Real>(ledger_de));
 
   // store appropriate counters
   if (only_testfloors) {
@@ -308,7 +396,13 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     pmy_pack->pmesh->ecounter.neos_vceil  += nceilv_;
     pmy_pack->pmesh->ecounter.neos_fail   += nfail_;
     pmy_pack->pmesh->ecounter.nde_energy += nenergy;
+    pmy_pack->pmesh->ecounter.nde_fallback += nfallback;
     pmy_pack->pmesh->ecounter.maxit_c2p = maxit_;
+    if (book) {
+      pmy_pack->pmesh->ecounter.eos_floor_energy += ledger_e;
+      pmy_pack->pmesh->ecounter.eos_floor_mass += ledger_d;
+      pmy_pack->pmesh->ecounter.de_energy_change += ledger_de;
+    }
   }
 
   return;

@@ -37,12 +37,27 @@ Real VelocityResidual(const Real x, const Real d, const Real z_k,
   return (x - 1.0) + x * ((delta_eps + p / rho) / norm);
 }
 
+// Rounding operations in the Kastaun form eps = W q - z r + z^2/(1+W): z*r 1,
+// W*q 2, z*z/(1+W) 5 (the sum 1+W is 4), and the final sum 6. As in
+// athenak-transients (kHydEpsRoundingOps, ideal_c2p_hyd.hpp).
+constexpr int kEpsRoundingOps = 6;
+
 // D, S^i and tau here are measured by the normal observer. s2 is S_i S^i
 // in the spatial metric, and the primitive velocity is W v^i.
+//
+// eps_unresolved, when given, is set where the energy equation holds no
+// significant digit of the specific internal energy eps: in the Kastaun form
+// eps is the difference of terms of size W|q|, z r and z^2/(1+W), so rounding
+// alone moves it by kEpsRoundingOps*eps_mach times their sum, and tau itself
+// carries tau_rounding from the sum that formed it (W times that per unit D).
+// A root whose eps is not above that is noise. It changes nothing here and is
+// judged on eps before the floors act (athenak-transients, eps_unresolved of
+// SingleC2P_IdealSRHyd; the tau term is added here).
 KOKKOS_INLINE_FUNCTION
 bool Recover(const HydCons1D &u, const Real s2, const EOS_Data &eos,
              HydPrim1D &w, bool &dfloor_used, bool &efloor_used,
-             int &iter_used) {
+             int &iter_used, bool *eps_unresolved = nullptr,
+             const Real tau_rounding = 0.0) {
   if (!Kokkos::isfinite(u.d) || !Kokkos::isfinite(u.e) ||
       !Kokkos::isfinite(s2)) {
     return false;
@@ -141,9 +156,18 @@ bool Recover(const HydCons1D &u, const Real s2, const EOS_Data &eos,
   const Real z = x * z_k;
   const Real lor = hypot(static_cast<Real>(1.0), z);
   const Real rho = d / lor;
+  const Real eps = eps_min + EnergyAboveMinimum(z, z_k, w_k, norm, lor);
+  if (eps_unresolved != nullptr) {
+    const Real rounding =
+        static_cast<Real>(kEpsRoundingOps) *
+            std::numeric_limits<Real>::epsilon() *
+            (lor * fabs(q) + z * r + (z * z) / (1.0 + lor)) +
+        lor * (tau_rounding / d);
+    *eps_unresolved = !(eps > rounding);
+  }
   w.d = fmax(rho, eos.dfloor);
   dfloor_used = dfloor_used || rho < eos.dfloor;
-  w.e = w.d * (eps_min + EnergyAboveMinimum(z, z_k, w_k, norm, lor));
+  w.e = w.d * eps;
   if (!Kokkos::isfinite(w.e)) {
     return false;
   }
@@ -199,10 +223,54 @@ void SingleP2C_GRHyd(const Real glower[][4], const Real gupper[][4],
   u.e = GREnergyOffset(u, gupper, alpha) - tau;
 }
 
+// Rounding of tau = GREnergyOffset - E: a few ulp of the magnitudes summed.
+KOKKOS_INLINE_FUNCTION
+Real TauRounding(const HydCons1D &u, const Real gupper[][4], const Real alpha) {
+  const Real alpha_sq = -1.0 / gupper[0][0];
+  const Real one_minus_alpha = (-gupper[0][0] - 1.0) * alpha_sq / (1.0 + alpha);
+  const Real magnitude =
+      fabs(one_minus_alpha * u.d) +
+      alpha_sq * (fabs(gupper[0][1] * u.mx) + fabs(gupper[0][2] * u.my) +
+                  fabs(gupper[0][3] * u.mz)) +
+      fabs(u.e);
+  return 4.0 * std::numeric_limits<Real>::epsilon() * magnitude;
+}
+
+// KORAL's verdict on an energy root that needed a floor (athenak-transients,
+// IdealSRHydHotInversionFails): the cell's own normal-frame state is inverted
+// again with every floor at zero, and the energy equation has failed if that
+// solve fails, still needs a floor (D < 0, or tau below the pressureless
+// bound, i.e. eps < 0), holds no significant digit of eps, or is not finite.
+// The result is only a verdict and is discarded.
+KOKKOS_INLINE_FUNCTION
+bool HotInversionFails(const HydCons1D &u_normal, const Real s2,
+                       const EOS_Data &eos, const Real tau_rounding) {
+  EOS_Data raw = eos;
+  raw.dfloor = 0.0;
+  raw.pfloor = 0.0;
+  raw.tfloor = 0.0;
+  HydPrim1D w{};
+  bool dfloor = false, efloor = false, unresolved = false;
+  int iter = 0;
+  if (!Recover(u_normal, s2, raw, w, dfloor, efloor, iter, &unresolved,
+               tau_rounding)) {
+    return true;
+  }
+  return dfloor || efloor || unresolved ||
+         !(Kokkos::isfinite(w.d) && Kokkos::isfinite(w.e) &&
+           Kokkos::isfinite(w.vx) && Kokkos::isfinite(w.vy) &&
+           Kokkos::isfinite(w.vz));
+}
+
+// eps_unresolved and floor_hot_failed are optional outputs for the entropy
+// fallback: the significance test of Recover, and, where a floor acted on a
+// root that did not fail, HotInversionFails.
 KOKKOS_INLINE_FUNCTION
 void SingleC2P_GRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
                      const EOS_Data &eos, HydPrim1D &w, bool &dfloor_used,
-                     bool &efloor_used, bool &c2p_failure, int &iter_used) {
+                     bool &efloor_used, bool &c2p_failure, int &iter_used,
+                     bool *eps_unresolved = nullptr,
+                     bool *floor_hot_failed = nullptr) {
   HydCons1D u_normal;
   Real s2;
   TransformToSRHyd(u, glower, gupper, s2, u_normal);
@@ -210,9 +278,14 @@ void SingleC2P_GRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
   // preserves the thermal contribution in the nearly flat, cold limit.
   const Real alpha = sqrt(-1.0 / gupper[0][0]);
   u_normal.e = GREnergyOffset(u, gupper, alpha) - u.e;
-  if (!Recover(u_normal, s2, eos, w, dfloor_used, efloor_used, iter_used)) {
+  const bool checks = eps_unresolved != nullptr || floor_hot_failed != nullptr;
+  const Real tau_rounding = checks ? TauRounding(u, gupper, alpha) : 0.0;
+  if (!Recover(u_normal, s2, eos, w, dfloor_used, efloor_used, iter_used,
+               eps_unresolved, tau_rounding)) {
     w = {eos.dfloor, 0.0, 0.0, 0.0, InternalEnergyFloor(eos, eos.dfloor)};
     c2p_failure = true;
+  } else if (floor_hot_failed != nullptr && (dfloor_used || efloor_used)) {
+    *floor_hot_failed = HotInversionFails(u_normal, s2, eos, tau_rounding);
   }
 }
 

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -31,12 +32,28 @@ GAS_GAMMA = 5 / 3
 X = (np.arange(NX + 8) - 3.5) / 64 - 1
 
 
-def run(directory, exe, args):
+def run(directory, exe, args, timeout=120):
+    """Run athena; accept a run whose log is complete even if it hangs in MPI_Finalize."""
     directory.mkdir()
-    result = subprocess.run([exe, *args], cwd=directory, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    if result.returncode:
-        raise RuntimeError(result.stdout)
+    log = directory / "stdout.txt"
+    with open(log, "w") as out:
+        proc = subprocess.Popen([exe, *args], cwd=directory, stdout=out,
+                                stderr=subprocess.STDOUT, text=True)
+        start = time.monotonic()
+        while proc.poll() is None:
+            text = log.read_text()
+            if "zone-cycles/cpu_second" in text:
+                time.sleep(1)  # outputs are written before this line
+                proc.kill()
+                proc.wait()
+                return directory
+            if time.monotonic() - start > timeout:
+                proc.kill()
+                proc.wait()
+                raise RuntimeError(f"{directory.name}: timed out\n" + text)
+            time.sleep(0.2)
+    if proc.returncode:
+        raise RuntimeError(log.read_text())
     return directory
 
 

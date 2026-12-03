@@ -446,8 +446,18 @@ TaskStatus Hydro::ConToPrim(Driver *pdrive, int stage) {
   // dual energy (GR hydro) resets its entropy scalar only at the last stage of an
   // RK step, or outside the stages (stage 0: start-up)
   peos->eos_data.de_last_stage = (stage <= 0 || stage == pdrive->nexp_stages);
+  // A change to u0 after stage s reaches the end of the step multiplied by the
+  // gam0 of every later stage (exact for rk1, rk2 and rk3, whose u1 holds the
+  // step-start state).
+  c2p_keep_prims = (stage >= 1);
+  c2p_ledger_weight = 1.0;
+  for (int s = stage; s >= 1 && s < pdrive->nexp_stages; ++s) {
+    c2p_ledger_weight *= pdrive->gam0[s];
+  }
   peos->ConsToPrim(u0, w0, false, 0, n1m1, 0, n2m1, 0, n3m1);
   peos->eos_data.de_last_stage = true;
+  c2p_keep_prims = false;
+  c2p_ledger_weight = 1.0;
   return TaskStatus::complete;
 }
 
