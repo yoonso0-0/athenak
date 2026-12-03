@@ -20,6 +20,8 @@
 #include "athena.hpp"
 #include "globals.hpp"
 #include "mesh/mesh.hpp"
+#include "hydro/hydro.hpp"
+#include "eos/eos.hpp"
 #include "outputs.hpp"
 
 //----------------------------------------------------------------------------------------
@@ -44,6 +46,8 @@ void EventLogOutput::LoadOutputData(Mesh *pm) {
   int* pfail   = &(pm->ecounter.neos_fail);
   int* pmaxit  = &(pm->ecounter.maxit_c2p);
   std::int64_t* pfofc = &(pm->ecounter.nfofc);
+  std::int64_t* pde_blend = &(pm->ecounter.nde_blend);
+  std::int64_t* pde_rescue = &(pm->ecounter.nde_rescue);
   MPI_Allreduce(MPI_IN_PLACE, pdfloor, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pefloor, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, ptfloor, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -51,11 +55,14 @@ void EventLogOutput::LoadOutputData(Mesh *pm) {
   MPI_Allreduce(MPI_IN_PLACE, pfail,   1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pmaxit,  1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, pfofc,   1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, pde_blend, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, pde_rescue, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
 #endif
 
   // check if there is any data to be written
   no_output = true;
-  if (pm->ecounter.neos_dfloor > 0 ||
+  if (pm->ecounter.nde_blend > 0 || pm->ecounter.nde_rescue > 0 ||
+      pm->ecounter.neos_dfloor > 0 ||
       pm->ecounter.neos_efloor > 0 ||
       pm->ecounter.neos_tfloor > 0 ||
       pm->ecounter.neos_vceil  > 0 ||
@@ -89,11 +96,15 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       exit(EXIT_FAILURE);
     }
 
+    auto *hydro = pm->pmb_pack->phydro;
+    const bool dual_energy = hydro && hydro->peos->eos_data.de_scalar >= 0;
+
     // Write header, if it has not been written already
     if (!(header_written)) {
       std::fprintf(pfile,"# Athena event counter data\n");
       std::fprintf(pfile,"#  cycle eos_dfloor eos_efloor eos_tfloor eos_vceil");
       std::fprintf(pfile," eos_fail c2p_it fofc");
+      if (dual_energy) std::fprintf(pfile, " de_blend de_rescue");
       std::fprintf(pfile,"\n");  // terminate line
       header_written = true;
     }
@@ -108,6 +119,10 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
       std::fprintf(pfile, " %8d", pm->ecounter.neos_fail);
       std::fprintf(pfile, " %6d", pm->ecounter.maxit_c2p);
       std::fprintf(pfile, " %8" PRId64, pm->ecounter.nfofc);
+      if (dual_energy) {
+        std::fprintf(pfile, " %8" PRId64 " %8" PRId64, pm->ecounter.nde_blend,
+                     pm->ecounter.nde_rescue);
+      }
       std::fprintf(pfile,"\n"); // terminate line
     }
     std::fclose(pfile);
@@ -121,6 +136,8 @@ void EventLogOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   pm->ecounter.neos_fail = 0;
   pm->ecounter.maxit_c2p = 0;
   pm->ecounter.nfofc = 0;
+  pm->ecounter.nde_blend = 0;
+  pm->ecounter.nde_rescue = 0;
 
   // increment output time, clean up
   if (out_params.last_time < 0.0) {

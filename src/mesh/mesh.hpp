@@ -73,6 +73,9 @@ struct EventCounters {
   // over MPI ranks, which can exceed INT_MAX (e.g. floors holding a large background
   // region every step)
   std::int64_t nfofc, neos_dfloor, neos_efloor;
+  // blended dual energy: active cells with f_blend < 1, and entropy rescues of a
+  // failed energy inversion, counted at the last stage of a step
+  std::int64_t nde_blend = 0, nde_rescue = 0;
   int neos_tfloor, neos_vceil, neos_fail, maxit_c2p;
   EventCounters() : nfofc(0), neos_dfloor(0), neos_efloor(0), neos_tfloor(0),
                     neos_vceil(0), neos_fail(0), maxit_c2p(0) {}
