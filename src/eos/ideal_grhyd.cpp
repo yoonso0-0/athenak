@@ -78,7 +78,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   Real gm1 = eos_data.gamma - 1.0;
   // Blended dual energy: the FOFC predictor (only_testfloors) carries no scalars
   const bool de_on = eos.de_scalar >= 0 && !only_testfloors;
-  const bool count_de = de_on && cons.data() == pmy_pack->phydro->u0.data();
+  const bool de_write = de_on && eos.de_last_stage;
+  const bool count_de = de_write && cons.data() == pmy_pack->phydro->u0.data();
   const int scalar = nhyd + eos.de_scalar;
 
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
@@ -272,9 +273,9 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       prim(m,IEN,k,j,i) = w.e;
 
       // reset conserved variables if floor, ceiling, failure, or excision encountered,
-      // or where dual energy changed the state
+      // and at the last stage of a step where dual energy changed the state
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure || excised ||
-          blended || rescued) {
+          (de_write && (blended || rescued))) {
         if (eos.is_lte_gas_rad) {
           lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
         } else {
@@ -287,8 +288,9 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         cons(m,IEN,k,j,i) = u.e;
       }
 
-      // Dual energy resets the entropy scalar to the current state
-      if (de_on) {
+      // Dual energy resets the entropy scalar to the state at the last stage of a
+      // step, and at any stage where the carried scalar is invalid
+      if (de_on && (de_write || !lte::ValidEntropy(eos, cons(m,scalar,k,j,i)/u.d))) {
         cons(m,scalar,k,j,i) = u.d*lte::EntropyScalar(eos, w.d, w.e);
       }
 

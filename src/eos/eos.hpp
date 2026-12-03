@@ -35,6 +35,7 @@ struct EOS_Data {
   Real c2p_tol;      // convergence tolerance in relativistic C2P root find
   bool is_lte_gas_rad = false;
   int de_scalar = -1;  // passive entropy scalar for dual-energy GR hydro
+  bool de_last_stage = true;  // set by Hydro::ConToPrim; cons are reset only then
   Real de_blend_x0 = 0.0;   // blended dual energy: f = 1 for e/tau >= blend_x0, 0 for
   Real de_blend_xoff = 0.0; // <= blend_xoff, else sin^n(pi/2 (r-xoff)/(x0-xoff))
   int de_blend_n = 1;       // with n = blend_n

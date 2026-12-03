@@ -55,7 +55,7 @@
 //!   inverted density and f = 1 for r = e_cons/tau >= blend_x0, f = 0 for
 //!   r <= blend_xoff, else sin^n(pi (r - blend_xoff)/(2 (blend_x0 - blend_xoff)))
 //!   with n = blend_n (tau: normal-frame energy minus rest mass). The conserved
-//!   state and the scalar are reset from the blended state. A failed energy
+//!   state and the scalar are reset at the last RK stage. A failed energy
 //!   inversion is recovered from the entropy.
 //!   - blend_x0, blend_n (required); blend_xoff (default 0.1 blend_x0)
 //!
