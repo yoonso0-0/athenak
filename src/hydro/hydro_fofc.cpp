@@ -86,6 +86,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   bool &is_sr = pmy_pack->pcoord->is_special_relativistic;
   bool &is_gr = pmy_pack->pcoord->is_general_relativistic;
   auto &eos = peos->eos_data;
+  const int entropy_slot = nhydro + eos.de_scalar;
   const bool has_energy = (eos.is_ideal || eos.is_lte_gas_rad);
   auto &use_fofc_ = use_fofc;
   auto &fofc_ = fofc;
@@ -154,6 +155,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
       // store 1st-order fluxes
       flx1(m,IDN,k,j,i) = flux.d;
+      if (eos.de_scalar >= 0) {
+        flx1(m,entropy_slot,k,j,i) = flux.d * (flux.d >= 0.0 ?
+            w0_(m,entropy_slot,k,j,i-1) : w0_(m,entropy_slot,k,j,i));
+      }
       flx1(m,IM1,k,j,i) = flux.mx;
       flx1(m,IM2,k,j,i) = flux.my;
       flx1(m,IM3,k,j,i) = flux.mz;
@@ -190,6 +195,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
       // store 1st-order fluxes
       flx1(m,IDN,k,j,i+1) = flux.d;
+      if (eos.de_scalar >= 0) {
+        flx1(m,entropy_slot,k,j,i+1) = flux.d * (flux.d >= 0.0 ?
+            w0_(m,entropy_slot,k,j,i) : w0_(m,entropy_slot,k,j,i+1));
+      }
       flx1(m,IM1,k,j,i+1) = flux.mx;
       flx1(m,IM2,k,j,i+1) = flux.my;
       flx1(m,IM3,k,j,i+1) = flux.mz;
@@ -235,6 +244,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
         // store 1st-order fluxes, permutting indices
         flx2(m,IDN,k,j,i) = flux.d;
+        if (eos.de_scalar >= 0) {
+          flx2(m,entropy_slot,k,j,i) = flux.d * (flux.d >= 0.0 ?
+              w0_(m,entropy_slot,k,j-1,i) : w0_(m,entropy_slot,k,j,i));
+        }
         flx2(m,IM2,k,j,i) = flux.mx;
         flx2(m,IM3,k,j,i) = flux.my;
         flx2(m,IM1,k,j,i) = flux.mz;
@@ -272,6 +285,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
         // store 1st-order fluxes, permutting indices
         flx2(m,IDN,k,j+1,i) = flux.d;
+        if (eos.de_scalar >= 0) {
+          flx2(m,entropy_slot,k,j+1,i) = flux.d * (flux.d >= 0.0 ?
+              w0_(m,entropy_slot,k,j,i) : w0_(m,entropy_slot,k,j+1,i));
+        }
         flx2(m,IM2,k,j+1,i) = flux.mx;
         flx2(m,IM3,k,j+1,i) = flux.my;
         flx2(m,IM1,k,j+1,i) = flux.mz;
@@ -318,6 +335,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
         // store 1st-order fluxes, permutting indices
         flx3(m,IDN,k,j,i) = flux.d;
+        if (eos.de_scalar >= 0) {
+          flx3(m,entropy_slot,k,j,i) = flux.d * (flux.d >= 0.0 ?
+              w0_(m,entropy_slot,k-1,j,i) : w0_(m,entropy_slot,k,j,i));
+        }
         flx3(m,IM3,k,j,i) = flux.mx;
         flx3(m,IM1,k,j,i) = flux.my;
         flx3(m,IM2,k,j,i) = flux.mz;
@@ -355,6 +376,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
 
         // store 1st-order fluxes, permutting indices
         flx3(m,IDN,k+1,j,i) = flux.d;
+        if (eos.de_scalar >= 0) {
+          flx3(m,entropy_slot,k+1,j,i) = flux.d * (flux.d >= 0.0 ?
+              w0_(m,entropy_slot,k,j,i) : w0_(m,entropy_slot,k+1,j,i));
+        }
         flx3(m,IM3,k+1,j,i) = flux.mx;
         flx3(m,IM1,k+1,j,i) = flux.my;
         flx3(m,IM2,k+1,j,i) = flux.mz;

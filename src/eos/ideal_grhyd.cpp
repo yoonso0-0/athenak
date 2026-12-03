@@ -183,6 +183,10 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
 
     // set FOFC flag and quit loop if this function called only to check floors
     if (only_testfloors) {
+      // Dual energy: an energy floor in the predictor is not a FOFC trigger where the
+      // stage-start entropy scalar is valid, since the blend falls back on it there.
+      if (eos.de_scalar >= 0 &&
+          lte::ValidEntropy(eos, prim(m,nhyd+eos.de_scalar,k,j,i))) efloor_used = false;
       if (dfloor_used || efloor_used || vceiling_used || c2p_failure) {
         fofc_(m,k,j,i) = true;
         sumd++;  // use dfloor as counter for when either is true
