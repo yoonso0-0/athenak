@@ -6,6 +6,7 @@
 //========================================================================================
 
 #include <cmath>
+#include <limits>
 
 #include "eos/eos.hpp"
 
@@ -146,6 +147,42 @@ ThermodynamicState Thermodynamics(const EOS_Data &eos, const Real d,
   const Real cs2 =
       (de_dln_t > 0.0) ? pg_h + dp_dln_t * (dp_dln_t / de_dln_t) : 0.0;
   return {p, h, cs2};
+}
+
+// Gamma-law states carry K = p/rho^gamma, including LTE with gamma=4/3.
+// Otherwise carry s/R with unit reference density and temperature (Johnson 2009).
+KOKKOS_INLINE_FUNCTION
+Real EntropyScalar(const EOS_Data &eos, const Real rho, const Real e) {
+  const Real gm1 = eos.gamma - 1.0;
+  if (UsesGammaLawPressure(eos)) return gm1 * e / pow(rho, eos.gamma);
+  const Real t = Temperature(e, rho / gm1, eos.arad);
+  return log(t) / gm1 - log(rho) + (4.0 / 3.0) * (eos.arad * t) * t * t / rho;
+}
+
+KOKKOS_INLINE_FUNCTION
+bool ValidEntropy(const EOS_Data &eos, const Real entropy) {
+  return Kokkos::isfinite(entropy) && (!UsesGammaLawPressure(eos) || entropy > 0.0);
+}
+
+KOKKOS_INLINE_FUNCTION
+Real EnergyFromEntropy(const EOS_Data &eos, const Real rho, const Real entropy) {
+  const Real gm1 = eos.gamma - 1.0;
+  if (UsesGammaLawPressure(eos)) return entropy * pow(rho, eos.gamma) / gm1;
+
+  // x = 4*(gamma-1)*a*T^3/rho obeys log(x) + x = b. Newton in log(x)
+  // avoids exponentiating the (potentially radiation-dominated) entropy.
+  const Real lr = log(rho);
+  const Real la = log(4.0 * gm1) + log(eos.arad);
+  const Real b = la + (3.0 * gm1 - 1.0) * lr + 3.0 * gm1 * entropy;
+  Real y = b > 1.0 ? log(b) : b;
+  for (int n = 0; n < 8; ++n) {
+    const Real x = exp(y);
+    const Real dy = ((y - b) + x) / (1.0 + x);
+    y -= dy;
+    if (fabs(dy) <= 2.0 * std::numeric_limits<Real>::epsilon() *
+                    fmax(1.0, fabs(y))) break;
+  }
+  return InternalEnergyFromTemperature(eos, rho, exp((y + lr - la) / 3.0));
 }
 
 } // namespace lte

@@ -216,6 +216,50 @@ void SingleC2P_GRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
   }
 }
 
+// At fixed entropy, solve z*h(rho,s) = |S|/D with rho = D/W in the
+// normal frame. Its derivative h*(1-v^2*c_s^2) is positive for a causal EOS.
+KOKKOS_INLINE_FUNCTION
+bool RecoverFromEntropy(const HydCons1D &u, Real glower[][4], Real gupper[][4],
+                        const EOS_Data &eos, const Real entropy, HydPrim1D &w,
+                        bool &dfloor_used, bool &efloor_used, int &iterations) {
+  HydCons1D normal;
+  Real s2;
+  TransformToSRHyd(u, glower, gupper, s2, normal);
+  const Real q = sqrt(fmax(s2, static_cast<Real>(0.0))) / normal.d;
+  if (!Kokkos::isfinite(q) || !(normal.d > 0.0)) return false;
+  const Real tol = fmax(eos.c2p_tol, 4.0 * std::numeric_limits<Real>::epsilon());
+  Real lo = 0.0, hi = q, z = 0.0;
+  for (iterations = 0; iterations < eos.c2p_max_iter; ++iterations) {
+    const Real lor = hypot(static_cast<Real>(1.0), z);
+    const Real rho = normal.d / lor;
+    const Real e = EnergyFromEntropy(eos, rho, entropy);
+    if (!Kokkos::isfinite(e) || !(e >= 0.0)) return false;
+    const auto state = Thermodynamics(eos, rho, e);
+    const Real h = state.enthalpy / rho;
+    const Real f = z - q / h;
+    if (!Kokkos::isfinite(h) || !Kokkos::isfinite(f)) return false;
+    if (fabs(f) <= tol * z) {
+      w.d = fmax(rho, eos.dfloor);
+      dfloor_used = rho < eos.dfloor;
+      w.e = dfloor_used ? EnergyFromEntropy(eos, w.d, entropy) : e;
+      const Real emin = eos.is_lte_gas_rad ? InternalEnergyFloor(eos, w.d) :
+          fmax(eos.IdealEintFloor(w.d), eos.sfloor * pow(w.d, eos.gamma)/(eos.gamma-1.0));
+      efloor_used = w.e < emin;
+      w.e = fmax(w.e, emin);
+      const Real scale = (1.0 / h) / normal.d;
+      w.vx = normal.mx * scale;
+      w.vy = normal.my * scale;
+      w.vz = normal.mz * scale;
+      return true;
+    }
+    if (f > 0.0) hi = z;
+    else lo = z;
+    const Real next = z - f / (1.0 - SQR(z / lor) * state.sound_speed_sq);
+    z = (next > lo && next <= hi) ? next : 0.5 * (lo + hi);
+  }
+  return false;
+}
+
 } // namespace lte
 
 #endif // EOS_LTE_C2P_HYD_HPP_
