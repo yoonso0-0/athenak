@@ -202,7 +202,8 @@ void SingleP2C_GRHyd(const Real glower[][4], const Real gupper[][4],
 KOKKOS_INLINE_FUNCTION
 void SingleC2P_GRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
                      const EOS_Data &eos, HydPrim1D &w, bool &dfloor_used,
-                     bool &efloor_used, bool &c2p_failure, int &iter_used) {
+                     bool &efloor_used, bool &c2p_failure, int &iter_used,
+                     Real *tau = nullptr) {
   HydCons1D u_normal;
   Real s2;
   TransformToSRHyd(u, glower, gupper, s2, u_normal);
@@ -210,6 +211,7 @@ void SingleC2P_GRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
   // preserves the thermal contribution in the nearly flat, cold limit.
   const Real alpha = sqrt(-1.0 / gupper[0][0]);
   u_normal.e = GREnergyOffset(u, gupper, alpha) - u.e;
+  if (tau != nullptr) *tau = u_normal.e;
   if (!Recover(u_normal, s2, eos, w, dfloor_used, efloor_used, iter_used)) {
     w = {eos.dfloor, 0.0, 0.0, 0.0, InternalEnergyFloor(eos, eos.dfloor)};
     c2p_failure = true;

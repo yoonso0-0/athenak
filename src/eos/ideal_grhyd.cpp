@@ -76,6 +76,10 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   auto &fofc_ = pmy_pack->phydro->fofc;
   auto eos = eos_data;
   Real gm1 = eos_data.gamma - 1.0;
+  // Blended dual energy: the FOFC predictor (only_testfloors) carries no scalars
+  const bool de_on = eos.de_scalar >= 0 && !only_testfloors;
+  const bool count_de = de_on && cons.data() == pmy_pack->phydro->u0.data();
+  const int scalar = nhyd + eos.de_scalar;
 
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
   auto &spin = pmy_pack->pcoord->coord_data.bh_spin;
@@ -93,8 +97,10 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   const int nmkji = nmb*nkji;
 
   int nfloord_=0, nfloore_=0, nceilv_=0, nfail_=0, maxit_=0;
+  int nblend_=0, nrescue_=0;
   Kokkos::parallel_reduce("grhyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
-  KOKKOS_LAMBDA(const int &idx, int &sumd, int &sume, int &sumv, int &sumf, int &max_it) {
+  KOKKOS_LAMBDA(const int &idx, int &sumd, int &sume, int &sumv, int &sumf, int &max_it,
+                int &sum_blend, int &sum_rescue) {
     int m = (idx)/nkji;
     int k = (idx - m*nkji)/nji;
     int j = (idx - m*nkji - k*nji)/ni;
@@ -130,6 +136,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     bool dfloor_used=false, efloor_used=false;
     bool vceiling_used=false, c2p_failure=false;
     int iter_used=0;
+    bool blended=false, rescued=false;
+    Real tau = 0.0;  // normal-frame energy minus rest mass, for the blend ratio
 
     // Only execute cons2prim if outside excised region
     bool excised = false;
@@ -152,17 +160,70 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     if (!(excised)) {
       if (eos.is_lte_gas_rad) {
         lte::SingleC2P_GRHyd(u, glower, gupper, eos, w,
-                            dfloor_used, efloor_used, c2p_failure, iter_used);
+                            dfloor_used, efloor_used, c2p_failure, iter_used, &tau);
       } else {
         // calculate SR conserved quantities
         HydCons1D u_sr;
         Real s2;
         TransformToSRHyd(u,glower,gupper,s2,u_sr);
+        tau = u_sr.e;
 
         // call c2p function
         // (inline function in ideal_c2p_hyd.hpp file)
         SingleC2P_IdealSRHyd(u_sr, eos, s2, w,
                              dfloor_used, efloor_used, c2p_failure, iter_used);
+      }
+
+      // Blended dual energy: e = f e_cons + (1-f) e_aux, with e_aux from the passive
+      // entropy at the energy inversion's density, and f = 1 for r = e_cons/tau >=
+      // blend_x0, 0 for r <= blend_xoff, else sin^n(pi (r - blend_xoff)/(2 (blend_x0
+      // - blend_xoff))), continuous at both ends. A failed energy inversion is
+      // recovered from (D, S_i, entropy) instead.
+      if (de_on && u.d > 0.0) {
+        const Real entropy = cons(m,scalar,k,j,i)/u.d;
+        if (lte::ValidEntropy(eos, entropy)) {
+          if (c2p_failure) {
+            HydPrim1D w_s;
+            bool dfloor_s = false, efloor_s = false;
+            int iter_s = 0;
+            if (lte::RecoverFromEntropy(u, glower, gupper, eos, entropy, w_s,
+                                        dfloor_s, efloor_s, iter_s)) {
+              w = w_s;
+              dfloor_used = dfloor_s;
+              efloor_used = efloor_s;
+              c2p_failure = false;
+              rescued = true;
+            }
+            iter_used = (iter_s > iter_used) ? iter_s : iter_used;
+          } else {
+            Real f_blend = 0.0;
+            if (tau > 0.0) {
+              const Real ratio = w.e/tau;
+              if (ratio >= eos.de_blend_x0) {
+                f_blend = 1.0;
+              } else if (ratio <= eos.de_blend_xoff) {
+                f_blend = 0.0;  // deep cold: pure entropy branch
+              } else {
+                const Real s = sin((0.5*M_PI)*(ratio - eos.de_blend_xoff)
+                                   /(eos.de_blend_x0 - eos.de_blend_xoff));
+                f_blend = 1.0;
+                for (int p=0; p<eos.de_blend_n; ++p) f_blend *= s;
+              }
+            }
+            if (f_blend < 1.0) {
+              const Real e_aux = lte::EnergyFromEntropy(eos, w.d, entropy);
+              Real e = f_blend*w.e + (1.0 - f_blend)*e_aux;
+              if (Kokkos::isfinite(e)) {
+                const Real emin = eos.is_lte_gas_rad
+                    ? lte::InternalEnergyFloor(eos, w.d)
+                    : fmax(eos.IdealEintFloor(w.d), eos.sfloor*pow(w.d, eos.gamma)/gm1);
+                efloor_used = e < emin;
+                w.e = fmax(e, emin);
+                blended = true;
+              }
+            }
+          }
+        }
       }
 
       // apply velocity ceiling if necessary
@@ -192,6 +253,11 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         sumd++;  // use dfloor as counter for when either is true
       }
     } else {
+      if (count_de && i >= is && i <= indcs.ie && j >= js && j <= indcs.je &&
+          k >= ks && k <= indcs.ke) {
+        if (blended) {sum_blend++;}
+        if (rescued) {sum_rescue++;}
+      }
       if (dfloor_used) {sumd++;}
       if (efloor_used) {sume++;}
       if (vceiling_used) {sumv++;}
@@ -205,8 +271,10 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
       prim(m,IVZ,k,j,i) = w.vz;
       prim(m,IEN,k,j,i) = w.e;
 
-      // reset conserved variables if floor, ceiling, failure, or excision encountered
-      if (dfloor_used || efloor_used || vceiling_used || c2p_failure || excised) {
+      // reset conserved variables if floor, ceiling, failure, or excision encountered,
+      // or where dual energy changed the state
+      if (dfloor_used || efloor_used || vceiling_used || c2p_failure || excised ||
+          blended || rescued) {
         if (eos.is_lte_gas_rad) {
           lte::SingleP2C_GRHyd(glower, gupper, w, eos, u);
         } else {
@@ -219,13 +287,19 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
         cons(m,IEN,k,j,i) = u.e;
       }
 
+      // Dual energy resets the entropy scalar to the current state
+      if (de_on) {
+        cons(m,scalar,k,j,i) = u.d*lte::EntropyScalar(eos, w.d, w.e);
+      }
+
       // convert scalars (if any)
       for (int n=nhyd; n<(nhyd+nscal); ++n) {
         prim(m,n,k,j,i) = cons(m,n,k,j,i)/u.d;
       }
     }
   }, Kokkos::Sum<int>(nfloord_), Kokkos::Sum<int>(nfloore_), Kokkos::Sum<int>(nceilv_),
-     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_));
+     Kokkos::Sum<int>(nfail_), Kokkos::Max<int>(maxit_), Kokkos::Sum<int>(nblend_),
+     Kokkos::Sum<int>(nrescue_));
 
   // store appropriate counters
   if (only_testfloors) {
@@ -236,6 +310,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     pmy_pack->pmesh->ecounter.neos_vceil  += nceilv_;
     pmy_pack->pmesh->ecounter.neos_fail   += nfail_;
     pmy_pack->pmesh->ecounter.maxit_c2p = maxit_;
+    pmy_pack->pmesh->ecounter.nde_blend += nblend_;
+    pmy_pack->pmesh->ecounter.nde_rescue += nrescue_;
   }
 
   return;

@@ -49,6 +49,16 @@
 //!     the same region as the volume file, and their bound (_b) and unbound
 //!     (_ub) parts, which skip density-floored cells (see GlobalIntegrals)
 //!
+//! Blended dual energy (<problem>/dual_energy = true, needs <hydro>/nscalars >= 1):
+//!   scalar 0 carries the entropy. After each energy inversion the internal
+//!   energy becomes f e_cons + (1-f) e_aux, with e_aux from the entropy at the
+//!   inverted density and f = 1 for r = e_cons/tau >= blend_x0, f = 0 for
+//!   r <= blend_xoff, else sin^n(pi (r - blend_xoff)/(2 (blend_x0 - blend_xoff)))
+//!   with n = blend_n (tau: normal-frame energy minus rest mass). The conserved
+//!   state and the scalar are reset from the blended state. A failed energy
+//!   inversion is recovered from the entropy.
+//!   - blend_x0, blend_n (required); blend_xoff (default 0.1 blend_x0)
+//!
 //! Equatorial symmetry: with a reflecting boundary at z = 0 the mesh may cover
 //! only the upper or the lower half. The flux surfaces then still integrate
 //! the full sphere, the volume and global integrals are doubled to the full
@@ -456,6 +466,17 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     user_hist_tags.push_back("volume");
     user_hist_tags.push_back("global");
   }
+  const bool dual_energy = pin->GetOrAddBoolean("problem", "dual_energy", false);
+  if (dual_energy) {
+    if (phydro->nscalars < 1)
+      Fatal("<problem>/dual_energy needs <hydro>/nscalars >= 1.");
+    auto &eos_de = phydro->peos->eos_data;
+    eos_de.de_scalar = 0;
+    eos_de.de_blend_x0 = pin->GetReal("problem", "blend_x0");
+    eos_de.de_blend_xoff =
+        pin->GetOrAddReal("problem", "blend_xoff", 0.1*eos_de.de_blend_x0);
+    eos_de.de_blend_n = pin->GetInteger("problem", "blend_n");
+  }
   if (restart)
     return;
 
@@ -725,6 +746,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         w0(m, IVZ, k, j, i) = uu3;
         for (int n = nhydro; n < nvars; ++n) {
           w0(m, n, k, j, i) = 0.0;
+        }
+        if (dual_energy) {
+          w0(m, nhydro, k, j, i) = lte::EntropyScalar(eos, rho, eint);
         }
       });
 

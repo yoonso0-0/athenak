@@ -59,6 +59,7 @@ dexcise     = 1.0e-8     # density inside excision (initial and every step)
 pexcise     = 0.333e-10  # pressure inside excision (initial and every step)
 
 <hydro>
+nscalars    = 0          # set to at least 1 when using dual_energy
 eos         = lte_gas_rad  # required: gas plus trapped LTE photons (uses density_scale, mu)
 reconstruct = ppm4       # spatial reconstruction method
 rsolver     = hlle       # Riemann-solver to be used
@@ -69,6 +70,9 @@ fofc        = true       # Enable first order flux correction
 gamma_max   = 20.0       # Enable ceiling on Lorentz factor
 
 <problem>
+dual_energy   = false             # blend the energy equation with the adiabat in
+                                  # scalar 0; then also set blend_x0 and blend_n
+                                  # (blend_xoff defaults to 0.1 blend_x0)
 # Collision parameters (required unless a default is noted). The profile and
 # the u fits are described in collision_debris.athinput.
 smbh_mass     = 1.0e6             # SMBH mass [M_sun]; sets r_g and t_g
