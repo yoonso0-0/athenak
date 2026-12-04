@@ -174,8 +174,8 @@ void MeshBoundaryValuesCC::ConsToPrimCoarseBndry(const DvceArray5D<Real> &cons,
         prim(m,IEN,k,j,i) = w.e;
         // convert scalars (if any)
         for (int n=nhyd; n<(nhyd+nscal); ++n) {
-          // apply scalar floor
-          if (cons(m,n,k,j,i) < 0.0) {
+          // apply scalar floor (not to the dual-energy entropy, which may be negative)
+          if (n != nhyd + eos.de_scalar && cons(m,n,k,j,i) < 0.0) {
             cons(m,n,k,j,i) = 0.0;
           }
           prim(m,n,k,j,i) = cons(m,n,k,j,i)/u.d;
