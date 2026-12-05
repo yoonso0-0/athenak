@@ -26,6 +26,7 @@
 #include "refinement_criteria.hpp"
 
 #include "dyn_grmhd/dyn_grmhd.hpp"
+#include "eos/eos.hpp"
 #include "hydro/hydro.hpp"
 #include "mhd/mhd.hpp"
 #include "radiation/radiation.hpp"
@@ -1060,6 +1061,13 @@ void MeshRefinement::RefineCC(DualArray1D<int> &n2o, DvceArray5D<Real> &a,
   bool &multi_d = pmy_mesh->multi_d;
   bool &three_d = pmy_mesh->three_d;
   auto &ngids_ = new_gids_eachrank[global_variable::my_rank];
+  // GR hydro dual energy: prolongate the conserved entropy scalar D*s as s times D
+  int ratio_v = -1;
+  auto *phydro = pmy_mesh->pmb_pack->phydro;
+  if (phydro != nullptr && a.data() == phydro->u0.data() &&
+      phydro->peos->eos_data.de_scalar >= 0) {
+    ratio_v = phydro->nhydro + phydro->peos->eos_data.de_scalar;
+  }
   // Outer loop over (# of MeshBlocks sent)*(# of variables)
   int nmv = new_nmb*nvar;
   Kokkos::TeamPolicy<> policy(DevExeSpace(), nmv, Kokkos::AUTO);
@@ -1088,7 +1096,9 @@ void MeshRefinement::RefineCC(DualArray1D<int> &n2o, DvceArray5D<Real> &a,
         int fk = 2*k - cks;  // correct when cks=ks
 
         // call inlined prolongation operator for CC variables
-        if (!is_z4c) {
+        if (v == ratio_v) {
+          ProlongCCRatio(m,v,IDN,k,j,i,fk,fj,fi,multi_d,three_d,ca,a);
+        } else if (!is_z4c) {
           ProlongCC(m,v,k,j,i,fk,fj,fi,multi_d,three_d,ca,a);
         } else {
           switch (indcs.ng) {
