@@ -12,6 +12,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 #include "athena.hpp"
 #include "mesh/mesh.hpp"
@@ -41,6 +42,21 @@ void IdealGRHydro::EnableLTEGasRadiation(ParameterInput *pin) {
   // The base EOS initializes sfloor to FLT_MIN when no floor is requested.
   if (eos_data.sfloor > FLT_MIN) {
     std::cerr << "### FATAL ERROR: <hydro>/sfloor is unsupported with lte_gas_rad."
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
+  const std::string inversion =
+      pin->GetOrAddString("hydro", "lte_temperature_inversion", "halley");
+  if (inversion == "analytic") {
+    eos_data.lte_temperature_inversion = LTETemperatureInversion::analytic;
+  } else if (inversion == "taylor_halley") {
+    eos_data.lte_temperature_inversion = LTETemperatureInversion::taylor_halley;
+  } else if (inversion == "halley") {
+    eos_data.lte_temperature_inversion = LTETemperatureInversion::halley;
+  } else {
+    std::cerr << "### FATAL ERROR: <hydro>/lte_temperature_inversion must be "
+              << "'halley', 'analytic', or 'taylor_halley', got '" << inversion << "'."
               << std::endl;
     std::exit(EXIT_FAILURE);
   }

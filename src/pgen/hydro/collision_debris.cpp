@@ -571,8 +571,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     // Temperature [K] the EOS assigns to debris of density rho at distance r,
     // from the fitted u (the initial data), to set beside the fitted T.
     auto lte_temperature = [&](const Real r, const Real rho) {
-      return lte::Temperature(rho * DebrisSpecificEnergy(r, fit),
-                              rho / (eos.gamma - 1.0), eos.arad) /
+      return lte::TemperatureFromEnergy(eos, rho, rho * DebrisSpecificEnergy(r, fit)) /
              debris.kelvin_to_code;
     };
     std::ostringstream msg;

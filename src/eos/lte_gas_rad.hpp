@@ -12,36 +12,89 @@
 
 namespace lte {
 
-// Invert y = a*T + b*T^4. The smaller of the pure-gas and pure-radiation
-// temperatures bounds T from above. In scaled units the coefficients are in
-// [0,1] and at least one is unity, so the root is in [0.72, 1]. From x=1,
-// three Halley steps reach the root to roundoff for every coefficient ratio;
-// a fixed count avoids a data-dependent exit.
+// Positive root of rad*x^4 + gas*x = 1 via the quartic factorization of
+// Baumgarte & Shapiro (2025), Sec. 2, doi:10.3847/1538-4357/adbd10.
 KOKKOS_INLINE_FUNCTION
-Real Temperature(const Real y, const Real a, const Real b) {
-  if (y <= 0.0) {
-    return 0.0;
-  }
-  if (b == 0.0) {
-    return y / a;
-  }
-  const Real t_gas = y / a;
-  const Real t_rad = sqrt(sqrt(y)) / sqrt(sqrt(b));
-  const Real t_max = fmin(t_gas, t_rad);
-  if (t_max == 0.0) {
-    return 0.0;
-  }
-  const Real gas = t_max / t_gas;
-  const Real rad = SQR(SQR(t_max / t_rad));
-  Real x = 1.0;
-  for (int n = 0; n < 3; ++n) {
+Real AnalyticTemperatureRoot(const Real gas, const Real rad) {
+  // Set w = c*x to obtain w^4 + gas*w - c = 0. The resolvent is
+  // m^3 + 3*p*m = gas^2. Cardano gives m = u - v, with u*v = p.
+  const Real c = Kokkos::cbrt(rad);
+  const Real p = static_cast<Real>(4.0 / 3.0) * c;
+  const Real half_gas_sq = static_cast<Real>(0.5) * SQR(gas);
+  const Real u = Kokkos::cbrt(half_gas_sq + Kokkos::sqrt(SQR(half_gas_sq) + p * p * p));
+  const Real v = p / u;
+  // Use u^3 - v^3 = gas^2 to evaluate s = sqrt(m) without cancellation.
+  const Real denom = Kokkos::sqrt(SQR(u) + p + SQR(v));
+  const Real s = gas / denom;
+  // In the quadratic w^2 + s*w - c*t = 0, t = 2/(s^2 + gas/s).
+  // Rationalizing the positive root lets x = w/c stay regular as c goes to zero.
+  const Real t = static_cast<Real>(2.0) / (SQR(s) + denom);
+  return static_cast<Real>(2.0) * t /
+         (s + Kokkos::sqrt(SQR(s) + static_cast<Real>(4.0) * c * t));
+}
+
+// A fixed step count avoids a data-dependent exit from the Halley loop.
+template <int steps>
+KOKKOS_INLINE_FUNCTION
+Real HalleyTemperatureRoot(const Real gas, const Real rad, Real x) {
+  for (int n = 0; n < steps; ++n) {
     const Real rad_x2 = rad * x * x;
     const Real f = x * (gas + rad_x2 * x) - 1.0;
     const Real df = gas + 4.0 * rad_x2 * x;
     // Halley step; f''/2 = 6*rad*x^2.
     x -= f * df / (df * df - 6.0 * f * rad_x2);
   }
-  return t_max * x;
+  return x;
+}
+
+// Invert y = a*T + b*T^4. The smaller of the pure-gas and pure-radiation
+// temperatures bounds T from above. In scaled units the coefficients are in
+// [0,1] and at least one is unity, so the root is in [0.72, 1].
+KOKKOS_INLINE_FUNCTION
+Real Temperature(const Real y, const Real a, const Real b,
+                 const LTETemperatureInversion inversion =
+                     LTETemperatureInversion::halley) {
+  if (y <= 0.0) {
+    return 0.0;
+  }
+  if (b == 0.0) {
+    return y / a;
+  }
+  const Real t_rad = sqrt(sqrt(y)) / sqrt(sqrt(b));
+  if (a == 0.0) {
+    return t_rad;
+  }
+  const Real t_gas = y / a;
+  const Real t_max = fmin(t_gas, t_rad);
+  if (t_max == 0.0) {
+    return 0.0;
+  }
+  const Real gas = t_max / t_gas;
+  const Real rad = SQR(SQR(t_max / t_rad));
+  if (inversion == LTETemperatureInversion::analytic) {
+    return t_max * AnalyticTemperatureRoot(gas, rad);
+  }
+  if (inversion == LTETemperatureInversion::taylor_halley) {
+    // A seed within 1.4% of the root lets two Halley steps reach roundoff.
+    // Radiation side (rad = 1): Baumgarte & Shapiro (2025) Eq. 20 to O(gas^2).
+    // Gas side (gas = 1): a minimax quadratic over rad in [0, 1], because the
+    // gas-dominated series diverges past rad = 27/256. w is exactly 0 or 1, so
+    // the blend selects one seed without a branch.
+    const Real w = static_cast<Real>(gas == 1.0);
+    const Real seed_gas = static_cast<Real>(0.98613441773400623) +
+        rad * (static_cast<Real>(-0.52609576608460673) +
+               rad * static_cast<Real>(0.27451397237648167));
+    const Real seed_rad = 1 - gas * (static_cast<Real>(0.25) +
+                                     gas * static_cast<Real>(1.0 / 32.0));
+    return t_max * HalleyTemperatureRoot<2>(gas, rad, w * seed_gas + (1 - w) * seed_rad);
+  }
+  return t_max * HalleyTemperatureRoot<3>(gas, rad, 1.0);
+}
+
+KOKKOS_INLINE_FUNCTION
+Real TemperatureFromEnergy(const EOS_Data &eos, const Real d, const Real eint) {
+  return Temperature(eint, d / (eos.gamma - 1.0), eos.arad,
+                     eos.lte_temperature_inversion);
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -62,7 +115,7 @@ Real Pressure(const EOS_Data &eos, const Real d, const Real eint) {
   if (UsesGammaLawPressure(eos)) {
     return eos.IdealGasPressure(eint);
   }
-  const Real t = Temperature(eint, d / (eos.gamma - 1.0), eos.arad);
+  const Real t = TemperatureFromEnergy(eos, d, eint);
   return d * t + RadiationEnergy(eos.arad, t) / 3.0;
 }
 
@@ -74,7 +127,7 @@ Real EnthalpyDensity(const EOS_Data &eos, const Real d, const Real eint,
 
 KOKKOS_INLINE_FUNCTION
 Real TemperatureFromPressure(const EOS_Data &eos, const Real d, const Real p) {
-  return Temperature(p, d, eos.arad / 3.0);
+  return Temperature(p, d, eos.arad / 3.0, eos.lte_temperature_inversion);
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -133,7 +186,7 @@ ThermodynamicState Thermodynamics(const EOS_Data &eos, const Real d,
     const Real cs2 = eos.gamma * p / (d + eos.gamma * p / gm1);
     return {p, h, cs2};
   }
-  const Real t = Temperature(eint, d / gm1, eos.arad);
+  const Real t = TemperatureFromEnergy(eos, d, eint);
   const Real pg = d * t;
   const Real er = RadiationEnergy(eos.arad, t);
   const Real p = pg + er / 3.0;
@@ -155,7 +208,7 @@ KOKKOS_INLINE_FUNCTION
 Real EntropyScalar(const EOS_Data &eos, const Real rho, const Real e) {
   const Real gm1 = eos.gamma - 1.0;
   if (UsesGammaLawPressure(eos)) return gm1 * e / pow(rho, eos.gamma);
-  const Real t = Temperature(e, rho / gm1, eos.arad);
+  const Real t = TemperatureFromEnergy(eos, rho, e);
   return log(t) / gm1 - log(rho) + (4.0 / 3.0) * (eos.arad * t) * t * t / rho;
 }
 

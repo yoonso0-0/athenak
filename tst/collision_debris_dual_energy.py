@@ -184,7 +184,11 @@ def check(directory, exe, baseline, pool):
             baselines[eos] = (pool.submit(run, directory / ("original_" + eos), baseline,
                                           settings),
                               pool.submit(run, directory / ("disabled_" + eos), exe, settings))
-    shock_run = evolve("shock", "shock")
+    shock_run = evolve("shock", "shock", extra=["hydro/lte_temperature_inversion=halley"])
+    alternate_shock_runs = {
+        scheme: evolve(f"{scheme}_shock", "shock", extra=[
+            f"hydro/lte_temperature_inversion={scheme}"])
+        for scheme in ("analytic", "taylor_halley")}
     reference_run = evolve("conservative", "shock", dual=False)
     mixed_run = evolve("mixed", "exp")
     ideal53_run = evolve("ideal53", "exp", ideal=True)
@@ -265,6 +269,12 @@ def check(directory, exe, baseline, pool):
           "e/e_hot <", cold["false"].max(), flush=True)
 
     shock, _ = shock_run.result()
+    for scheme, future in alternate_shock_runs.items():
+        alternate_shock, _ = future.result()
+        for field in shock:
+            np.testing.assert_allclose(alternate_shock[field], shock[field], rtol=2e-6,
+                                       atol=1e-11, err_msg=f"{field} with {scheme}")
+        print(f"{scheme} and halley agree on the shock profiles", flush=True)
     reference, _ = reference_run.result()
     # Plateau between the contact and right-moving shock, at t=8.
     downstream = (X[4:-4]/8 > 0.054) & (X[4:-4]/8 < 0.059)

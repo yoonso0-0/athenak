@@ -61,6 +61,7 @@ pexcise     = 0.333e-10  # pressure inside excision (initial and every step)
 <hydro>
 nscalars    = 0          # set to at least 1 when using dual_energy
 eos         = lte_gas_rad  # required: gas plus trapped LTE photons (uses density_scale, mu)
+lte_temperature_inversion = halley  # halley (default), analytic, or taylor_halley
 reconstruct = ppm4       # spatial reconstruction method
 rsolver     = hlle       # Riemann-solver to be used
 dfloor      = 1.0e-9     # floor on density rho; also the initial background outside excision
