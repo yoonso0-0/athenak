@@ -58,6 +58,49 @@ void ProlongCC(const int m, const int v, const int k, const int j, const int i,
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn ProlongCCRatio()
+//! \brief As ProlongCC for a density-weighted variable a(v) = a(vd)*s: prolongates
+//! the ratio s and the density vd (as ProlongCC does) with min-mod slopes, and
+//! stores their product. Limiting a(v) itself would give s a slope that depends on
+//! its zero point, which for an entropy is arbitrary.
+
+KOKKOS_INLINE_FUNCTION
+void ProlongCCRatio(const int m, const int v, const int vd, const int k, const int j,
+                    const int i, const int fk, const int fj, const int fi,
+                    const bool multi_d, const bool three_d,
+                    const DvceArray5D<Real> &ca, const DvceArray5D<Real> &a) {
+  auto ratio = [&](const int kk, const int jj, const int ii) {
+    return ca(m,v,kk,jj,ii)/ca(m,vd,kk,jj,ii);
+  };
+  auto minmod = [](const Real dl, const Real dr) {
+    return 0.125*(SIGN(dl) + SIGN(dr))*fmin(fabs(dl), fabs(dr));
+  };
+  const Real d0 = ca(m,vd,k,j,i), s0 = ratio(k,j,i);
+  const Real dd1 = minmod(d0 - ca(m,vd,k,j,i-1), ca(m,vd,k,j,i+1) - d0);
+  const Real ds1 = minmod(s0 - ratio(k,j,i-1), ratio(k,j,i+1) - s0);
+  Real dd2 = 0.0, ds2 = 0.0, dd3 = 0.0, ds3 = 0.0;
+  if (multi_d) {
+    dd2 = minmod(d0 - ca(m,vd,k,j-1,i), ca(m,vd,k,j+1,i) - d0);
+    ds2 = minmod(s0 - ratio(k,j-1,i), ratio(k,j+1,i) - s0);
+  }
+  if (three_d) {
+    dd3 = minmod(d0 - ca(m,vd,k-1,j,i), ca(m,vd,k+1,j,i) - d0);
+    ds3 = minmod(s0 - ratio(k-1,j,i), ratio(k+1,j,i) - s0);
+  }
+  const int nk = three_d ? 2 : 1, nj = multi_d ? 2 : 1;
+  for (int ok = 0; ok < nk; ++ok) {
+    for (int oj = 0; oj < nj; ++oj) {
+      for (int oi = 0; oi < 2; ++oi) {
+        const Real sx = oi ? 1.0 : -1.0, sy = oj ? 1.0 : -1.0, sz = ok ? 1.0 : -1.0;
+        a(m,v,fk+ok,fj+oj,fi+oi) = (d0 + sx*dd1 + sy*dd2 + sz*dd3) *
+                                   (s0 + sx*ds1 + sy*ds2 + sz*ds3);
+      }
+    }
+  }
+  return;
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn ProlongFCSharedX1Face()
 //! \brief 2nd-order (piecewise-linear) prolongation operator for face-centered variables
 //! on shared X1-faces between fine and coarse cells

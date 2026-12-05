@@ -490,9 +490,6 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       Fatal("<problem>/dual_energy requires a 3D mesh.");
     if (pmy_mesh_->mb_indcs.ng < 4)
       Fatal("<problem>/dual_energy requires nghost >= 4.");
-    // The flag arrays are sized for the initial MeshBlock count.
-    if (pmy_mesh_->adaptive)
-      Fatal("<problem>/dual_energy does not support adaptive refinement.");
     if (user_srcs && user_srcs_func != nullptr &&
         user_srcs_func != DebrisShockFlag)
       Fatal("<problem>/dual_energy uses the user source-term hook.");
