@@ -197,8 +197,10 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
                                               e3x1_(m,ks,j  ,i) - e3cc_(m,ks,j  ,i-1));
       e3_r1 = UpwindEMF(flx2(m,IDN,ks,j,i), e3x1_(m,ks,j-1,i) - e3cc_(m,ks,j-1,i  ),
                                             e3x1_(m,ks,j  ,i) - e3cc_(m,ks,j  ,i  ));
-      e3(m,ks,j,i) = 0.25*(e3_l1 + e3_r1 + e3_l2 + e3_r2 +
-             e3x2_(m,ks,j,i-1) + e3x2_(m,ks,j,i) + e3x1_(m,ks,j-1,i) + e3x1_(m,ks,j,i));
+      // pairs that a reflection across x1 or x2 swaps are summed first
+      e3(m,ks,j,i) = 0.25*(((e3_l1 + e3_r1) + (e3_l2 + e3_r2)) +
+                           ((e3x2_(m,ks,j,i-1) + e3x2_(m,ks,j,i)) +
+                            (e3x1_(m,ks,j-1,i) + e3x1_(m,ks,j,i))));
     });
   }
 
@@ -349,8 +351,10 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
                                              e1x2_(m,k  ,j,i) - e1cc_(m,k  ,j-1,i));
       e1_r2 = UpwindEMF(flx3(m,IDN,k,j,i), e1x2_(m,k-1,j,i) - e1cc_(m,k-1,j  ,i),
                                            e1x2_(m,k  ,j,i) - e1cc_(m,k  ,j  ,i));
-      e1(m,k,j,i) = 0.25*(e1_l3 + e1_r3 + e1_l2 + e1_r2 +
-                e1x2_(m,k-1,j,i) + e1x2_(m,k,j,i) + e1x3_(m,k,j-1,i) + e1x3_(m,k,j,i));
+      // pairs that a reflection across x2 or x3 swaps are summed first
+      e1(m,k,j,i) = 0.25*(((e1_l3 + e1_r3) + (e1_l2 + e1_r2)) +
+                          ((e1x2_(m,k-1,j,i) + e1x2_(m,k,j,i)) +
+                           (e1x3_(m,k,j-1,i) + e1x3_(m,k,j,i))));
 
       // integrate E2 to corner using SG07
       Real e2_l3, e2_r3, e2_l1, e2_r1;
@@ -362,8 +366,10 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
                                              e2x1_(m,k  ,j,i) - e2cc_(m,k  ,j,i-1));
       e2_r1 = UpwindEMF(flx3(m,IDN,k,j,i), e2x1_(m,k-1,j,i) - e2cc_(m,k-1,j,i  ),
                                            e2x1_(m,k  ,j,i) - e2cc_(m,k  ,j,i  ));
-      e2(m,k,j,i) = 0.25*(e2_l3 + e2_r3 + e2_l1 + e2_r1 +
-                e2x3_(m,k,j,i-1) + e2x3_(m,k,j,i) + e2x1_(m,k-1,j,i) + e2x1_(m,k,j,i));
+      // pairs that a reflection across x3 or x1 swaps are summed first
+      e2(m,k,j,i) = 0.25*(((e2_l3 + e2_r3) + (e2_l1 + e2_r1)) +
+                          ((e2x3_(m,k,j,i-1) + e2x3_(m,k,j,i)) +
+                           (e2x1_(m,k-1,j,i) + e2x1_(m,k,j,i))));
 
       // integrate E3 to corner using SG07
       Real e3_l2, e3_r2, e3_l1, e3_r1;
@@ -375,8 +381,10 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
                                              e3x1_(m,k,j  ,i) - e3cc_(m,k,j  ,i-1));
       e3_r1 = UpwindEMF(flx2(m,IDN,k,j,i), e3x1_(m,k,j-1,i) - e3cc_(m,k,j-1,i  ),
                                            e3x1_(m,k,j  ,i) - e3cc_(m,k,j  ,i  ));
-      e3(m,k,j,i) = 0.25*(e3_l1 + e3_r1 + e3_l2 + e3_r2 +
-                e3x2_(m,k,j,i-1) + e3x2_(m,k,j,i) + e3x1_(m,k,j-1,i) + e3x1_(m,k,j,i));
+      // pairs that a reflection across x1 or x2 swaps are summed first
+      e3(m,k,j,i) = 0.25*(((e3_l1 + e3_r1) + (e3_l2 + e3_r2)) +
+                          ((e3x2_(m,k,j,i-1) + e3x2_(m,k,j,i)) +
+                           (e3x1_(m,k,j-1,i) + e3x1_(m,k,j,i))));
     });
   }
   return TaskStatus::complete;
