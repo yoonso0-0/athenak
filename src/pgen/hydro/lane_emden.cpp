@@ -4,11 +4,13 @@
 // Licensed under the 3-clause BSD License (the "LICENSE")
 //========================================================================================
 //! \file lane_emden.cpp
-//! \brief Analytic n=1 Newtonian polytrope in its fixed gravitational field.
+//! \brief Analytic n=1 Newtonian polytrope in its own fixed gravitational field, with an
+//! optional tidal field from a point-mass companion on a circular equatorial orbit.
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 #include "athena.hpp"
 #include "bvals/bvals.hpp"
@@ -31,13 +33,35 @@ struct StarParameters {
 
 StarParameters star;
 
+// Companion of mass M' at d(t) = a (cos(omega t), sin(omega t), 0). The star stays at
+// the origin, so working in its (accelerating) frame removes the companion's pull there:
+// g = -GM' [(x - d)/|x - d|^3 + d/a^3].
+struct CompanionParameters {
+  Real gm;  // GM'
+  Real separation;
+  Real omega;
+  Real stage_offset[3];  // (t_stage - t)/dt at each explicit RK stage
+};
+
+CompanionParameters companion;
+
+// The source hook gets no stage index, so count its calls within each cycle.
+Real StageTime(const Mesh *pm) {
+  static int last_cycle = -1, stage = 0;
+  stage = (pm->ncycle == last_cycle) ? stage + 1 : 0;
+  last_cycle = pm->ncycle;
+  return pm->time + companion.stage_offset[stage] * pm->dt;
+}
+
 bool AxisCoversStar(Real lower, Real upper, BoundaryFlag inner_bc,
-                    BoundaryFlag outer_bc, Real radius) {
+                    BoundaryFlag outer_bc, Real radius, bool mirror_ok) {
   // A reflecting face at the origin stands in for the mirrored half of the star.
   const bool covers_negative =
-      lower <= -radius || (lower == 0.0 && inner_bc == BoundaryFlag::reflect);
+      lower <= -radius ||
+      (mirror_ok && lower == 0.0 && inner_bc == BoundaryFlag::reflect);
   const bool covers_positive =
-      upper >= radius || (upper == 0.0 && outer_bc == BoundaryFlag::reflect);
+      upper >= radius ||
+      (mirror_ok && upper == 0.0 && outer_bc == BoundaryFlag::reflect);
   return covers_negative && covers_positive;
 }
 
@@ -77,6 +101,14 @@ void ApplyGravity(Mesh *pm, const Real bdt) {
   const auto u0 = pmbp->phydro->u0;
   const auto w0 = pmbp->phydro->w0;
   const auto s = star;
+  const auto c = companion;
+  Real dx = 0.0, dy = 0.0, gm_over_a3 = 0.0;
+  if (c.gm > 0.0) {
+    const Real phase = c.omega * StageTime(pm);
+    dx = c.separation * std::cos(phase);
+    dy = c.separation * std::sin(phase);
+    gm_over_a3 = c.gm / (SQR(c.separation) * c.separation);
+  }
 
   par_for(
       "lane_emden_gravity", DevExeSpace(), 0, pmbp->nmb_thispack - 1, indcs.ks,
@@ -88,15 +120,25 @@ void ApplyGravity(Mesh *pm, const Real bdt) {
         const Real z = CellCenterX(k - indcs.ks, indcs.nx3, mb.x3min, mb.x3max);
         const Real r = Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z));
 
+        const Real g_over_r = AccelerationOverRadius(r, s);
+        Real gx = g_over_r * x, gy = g_over_r * y, gz = g_over_r * z;
+        if (c.gm > 0.0) {
+          const Real sx = x - dx, sy = y - dy;
+          const Real s2 = SQR(sx) + SQR(sy) + SQR(z);
+          const Real gm_over_s3 = c.gm / (s2 * Kokkos::sqrt(s2));
+          gx -= gm_over_s3 * sx + gm_over_a3 * dx;
+          gy -= gm_over_s3 * sy + gm_over_a3 * dy;
+          gz -= gm_over_s3 * z;
+        }
+
         // u0 is already partly updated this stage, so take rho and v from w0.
-        const Real impulse =
-            bdt * w0(m, IDN, k, j, i) * AccelerationOverRadius(r, s);
-        u0(m, IM1, k, j, i) += impulse * x;
-        u0(m, IM2, k, j, i) += impulse * y;
-        u0(m, IM3, k, j, i) += impulse * z;
+        const Real rho_dt = bdt * w0(m, IDN, k, j, i);
+        u0(m, IM1, k, j, i) += rho_dt * gx;
+        u0(m, IM2, k, j, i) += rho_dt * gy;
+        u0(m, IM3, k, j, i) += rho_dt * gz;
         u0(m, IEN, k, j, i) +=
-            impulse * (x * w0(m, IVX, k, j, i) + y * w0(m, IVY, k, j, i) +
-                       z * w0(m, IVZ, k, j, i));
+            rho_dt * (gx * w0(m, IVX, k, j, i) + gy * w0(m, IVY, k, j, i) +
+                      gz * w0(m, IVZ, k, j, i));
       });
 }
 
@@ -129,6 +171,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddReal("problem", "atmosphere_pressure_fraction", 1.e-6);
   const Real temperature_fraction =
       pin->GetOrAddReal("problem", "atmosphere_temperature_fraction", 0.5);
+  // Companion mass in units of the star's, separation in units of R.
+  const Real mass_ratio = pin->GetOrAddReal("problem", "companion_mass_ratio", 0.0);
+  const Real separation =
+      radius * pin->GetOrAddReal("problem", "companion_separation", 4.0);
   const Real gamma = phydro->peos->eos_data.gamma;
   if (!std::isfinite(radius) || radius <= 0.0 || !std::isfinite(rho_c) ||
       rho_c <= 0.0 || !std::isfinite(grav) || grav <= 0.0 ||
@@ -148,21 +194,44 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   const auto &box = pmy_mesh_->mesh_size;
   const auto &bc = pmy_mesh_->mesh_bcs;
-  if (!AxisCoversStar(box.x1min, box.x1max, bc[inner_x1], bc[outer_x1],
-                      radius) ||
-      !AxisCoversStar(box.x2min, box.x2max, bc[inner_x2], bc[outer_x2],
-                      radius) ||
-      !AxisCoversStar(box.x3min, box.x3max, bc[inner_x3], bc[outer_x3],
-                      radius)) {
+  // The orbit breaks the x and y mirror symmetries but keeps z -> -z.
+  const bool xy_mirror_ok = !(mass_ratio > 0.0);
+  if (!AxisCoversStar(box.x1min, box.x1max, bc[inner_x1], bc[outer_x1], radius,
+                      xy_mirror_ok) ||
+      !AxisCoversStar(box.x2min, box.x2max, bc[inner_x2], bc[outer_x2], radius,
+                      xy_mirror_ok) ||
+      !AxisCoversStar(box.x3min, box.x3max, bc[inner_x3], bc[outer_x3], radius,
+                      true)) {
     std::cerr
         << "lane_emden needs each axis to extend beyond the stellar surface "
-           "or have a reflecting face at the origin on that side.\n";
+           "or have a reflecting face at the origin on that side (z only with "
+           "a companion).\n";
     std::exit(EXIT_FAILURE);
   }
 
   // M = 4 rho_c R^3/pi and P_c = (GM/R) rho_c/2 for n=1.
   const Real gm_over_radius = (4.0 / M_PI) * grav * rho_c * SQR(radius);
   star = {radius, static_cast<Real>(4.0 * M_PI * grav * rho_c), gm_over_radius};
+
+  // Keplerian circular orbit, omega^2 = G (M + M')/a^3.
+  const Real gm_companion = mass_ratio * gm_over_radius * radius;
+  companion = {gm_companion, separation,
+               std::sqrt((gm_over_radius * radius + gm_companion) /
+                         (SQR(separation) * separation)),
+               {0.0, 0.0, 0.0}};
+  if (mass_ratio > 0.0) {
+    const std::string integrator = pin->GetOrAddString("time", "integrator", "rk2");
+    if (integrator == "rk2") {
+      companion.stage_offset[1] = 1.0;
+    } else if (integrator == "rk3") {
+      companion.stage_offset[1] = 1.0;
+      companion.stage_offset[2] = 0.5;
+    } else if (integrator != "rk1") {
+      std::cerr << "lane_emden companion supports only rk1, rk2 and rk3.\n";
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
   user_srcs = true;
   user_srcs_func = ApplyGravity;
   if (restart)
@@ -176,7 +245,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const auto indcs = pmy_mesh_->mb_indcs;
   const auto size = pmbp->pmb->mb_size;
   const auto u0 = phydro->u0;
-  const int nvar = phydro->nhydro + phydro->nscalars;
+  const int nhydro = phydro->nhydro;
+  const int nvar = nhydro + phydro->nscalars;
 
   par_for(
       "lane_emden_init", DevExeSpace(), 0, pmbp->nmb_thispack - 1, indcs.ks,
@@ -205,8 +275,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         u0(m, IM2, k, j, i) = 0.0;
         u0(m, IM3, k, j, i) = 0.0;
         u0(m, IEN, k, j, i) = pressure * inv_gm1;
-        for (int n = IEN + 1; n < nvar; ++n) {
-          u0(m, n, k, j, i) = 0.0;
+        // The first passive scalar tags each cell with its initial radius.
+        for (int n = nhydro; n < nvar; ++n) {
+          u0(m, n, k, j, i) = (n == nhydro) ? rho * r : 0.0;
         }
       });
 }
