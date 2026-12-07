@@ -1,0 +1,62 @@
+# Positive octant of a Newtonian n=1 Lane-Emden star with fixed analytic gravity.
+# Build with -DPROBLEM=hydro/lane_emden.
+
+<job>
+basename = lane_emden
+
+<mesh>
+nghost = 3
+nx1    = 32
+x1min  = 0.0
+x1max  = 1.5
+ix1_bc = reflect
+ox1_bc = diode
+nx2    = 32
+x2min  = 0.0
+x2max  = 1.5
+ix2_bc = reflect
+ox2_bc = diode
+nx3    = 32
+x3min  = 0.0
+x3max  = 1.5
+ix3_bc = reflect
+ox3_bc = diode
+
+<meshblock>
+nx1 = 32
+nx2 = 32
+nx3 = 32
+
+<time>
+evolution  = dynamic
+integrator = rk3
+cfl_number = 0.3
+tlim       = 5.0
+ndiag      = 200
+
+<hydro>
+eos         = ideal
+gamma       = 2.0
+reconstruct = plm
+rsolver     = llf
+fofc        = true
+dfloor      = 1.0e-8   # below the atmosphere density for the parameters below
+pfloor      = 1.0e-10  # below the atmosphere pressure for the parameters below
+
+<problem>
+radius = 1.0
+central_density = 1.0
+gravitational_constant = 1.0
+atmosphere_pressure_fraction = 1.0e-6  # transition pressure / central pressure
+# Atmosphere P/rho in units of GM/R. 0.5 equals the central P/rho, so the centre sets dt.
+atmosphere_temperature_fraction = 0.5
+
+<output1>
+file_type   = hst
+dt          = 0.1
+data_format = %16.9e
+
+<output2>
+file_type = bin
+variable  = hydro_w
+dt        = 1.0
