@@ -224,13 +224,15 @@ if (NOT ${PROBLEM} STREQUAL "built_in_pgens")
   )
 endif()
 
-# no FP contraction (FMA) in the hydro reconstruction + Riemann solver TUs, so that the
-# y-sweep L<->R swap stays bit-exactly mirror symmetric
+# no FP contraction (FMA) in the hydro and MHD reconstruction + Riemann solver TUs, so
+# that the y-sweep L<->R swap stays bit-exactly mirror symmetric
+set(NO_FMA_SOURCES hydro/hydro_fluxes.cpp hydro/hydro_fofc.cpp
+                   mhd/mhd_fluxes.cpp mhd/mhd_fofc.cpp)
 if (Kokkos_ENABLE_CUDA)
-  set_source_files_properties(hydro/hydro_fluxes.cpp hydro/hydro_fofc.cpp
+  set_source_files_properties(${NO_FMA_SOURCES}
     PROPERTIES COMPILE_OPTIONS "--fmad=false;-Xcompiler;-ffp-contract=off")
 else()
-  set_source_files_properties(hydro/hydro_fluxes.cpp hydro/hydro_fofc.cpp
+  set_source_files_properties(${NO_FMA_SOURCES}
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
