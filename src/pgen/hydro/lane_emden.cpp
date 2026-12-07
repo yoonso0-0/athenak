@@ -275,9 +275,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         u0(m, IM2, k, j, i) = 0.0;
         u0(m, IM3, k, j, i) = 0.0;
         u0(m, IEN, k, j, i) = pressure * inv_gm1;
-        // The first passive scalar tags each cell with its initial radius.
+        // Passive scalars 0-3 tag each cell with its initial r, x, y, z; the rest are 0.
+        const Real tag[4] = {r, x, y, z};
         for (int n = nhydro; n < nvar; ++n) {
-          u0(m, n, k, j, i) = (n == nhydro) ? rho * r : 0.0;
+          u0(m, n, k, j, i) = (n - nhydro < 4) ? rho * tag[n - nhydro] : 0.0;
         }
       });
 }

@@ -41,7 +41,7 @@ gamma       = 2.0
 reconstruct = plm
 rsolver     = llf
 fofc        = true
-nscalars    = 1        # tracer of the initial radius
+nscalars    = 4        # tracers of the initial r, x, y, z
 dfloor      = 1.0e-8   # below the atmosphere density for the parameters below
 pfloor      = 1.0e-10  # below the atmosphere pressure for the parameters below
 
