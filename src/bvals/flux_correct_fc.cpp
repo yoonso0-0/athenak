@@ -441,6 +441,13 @@ TaskStatus MeshBoundaryValuesFC::RecvAndUnpackFluxFC(DvceEdgeFld4D<Real> &flx) {
 //! \brief Sums boundary buffer fluxes from neighboring MeshBlocks at the same level into
 //! flux (e.g. EMF) array if input argument 'same_level=true', or sums boundary buffer
 //! fluxes from neighboring MeshBlocks at a finer level into flux array otherwise.
+//!
+//! With same_level=true, an EMF on a MeshBlock edge is shared by up to four MeshBlocks,
+//! which must all compute the same bits, so that their copies of the faces they share
+//! stay identical (AMR derefinement, for one, takes a shared face from one of the
+//! children). These EMFs are summed in a separate pass as (own + diagonal neighbor) +
+//! (the two face neighbors), which is the same sum tree on all four MeshBlocks and is
+//! mapped onto itself by the reflections across both planes through the edge.
 
 void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
                                           const bool same_level, DvceArray2D<int> &nflx) {
@@ -451,6 +458,11 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
   auto &rbuf = recvbuf;
   auto &mblev = pmy_pack->pmb->mb_lev;
   auto &mbbcs = pmy_pack->pmb->mb_bcs;
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  bool &multi_d = pmy_pack->pmesh->multi_d;
+  bool &three_d = pmy_pack->pmesh->three_d;
+  // MeshBlock edges are summed separately only with same-level neighbors in 2D/3D
+  const bool edge_pass = same_level && multi_d;
 
   // Sum receive buffers into EMFs stored on MeshBlocks
   // Outer loop over (# of MeshBlocks)*(3 field components)
@@ -535,9 +547,12 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
               int k = idx / nj;
               int j = (idx - k * nj) + jl;
               k += kl;
+              // MeshBlock edges are summed in the edge pass below
               if (v==1) {
+                if (edge_pass && three_d && (k==kl || k==ku)) return;
                 flx.x2e(m,k,j,il) += rbuf[n].flux(m,ndat*v + (j-jl + nj*(k-kl)));
               } else if (v==2) {
+                if (edge_pass && (j==jl || j==ju)) return;
                 flx.x3e(m,k,j,il) += rbuf[n].flux(m,ndat*v + (j-jl + nj*(k-kl)));
               }
             });
@@ -564,8 +579,10 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
             int i = (idx - k * ni) + il;
             k += kl;
             if (v==0) {
+              if (edge_pass && three_d && (k==kl || k==ku)) return;
               flx.x1e(m,k,jl,i) += rbuf[n].flux(m,ndat*v + i-il + ni*(k-kl));
             } else if (v==2) {
+              if (edge_pass && (i==il || i==iu)) return;
               flx.x3e(m,k,jl,i) += rbuf[n].flux(m,ndat*v + i-il + ni*(k-kl));
             }
           });
@@ -577,7 +594,7 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
             Kokkos::single(Kokkos::PerTeam(tmember), [&] () {
               nflx(m,n) += 1;
             });
-          } else if (v==2) {
+          } else if (v==2 && !(edge_pass)) {
             Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,nk),[&](const int idx){
               int k = idx + kl;
               flx.x3e(m,k,jl,il) += rbuf[n].flux(m,ndat*v + (k-kl));
@@ -605,8 +622,10 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
             int i = (idx - j * ni) + il;
             j += jl;
             if (v==0) {
+              if (edge_pass && (j==jl || j==ju)) return;
               flx.x1e(m,kl,j,i) += rbuf[n].flux(m,ndat*v + i-il + ni*(j-jl));
             } else if (v==1) {
+              if (edge_pass && (i==il || i==iu)) return;
               flx.x2e(m,kl,j,i) += rbuf[n].flux(m,ndat*v + i-il + ni*(j-jl));
             }
           });
@@ -618,7 +637,7 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
             Kokkos::single(Kokkos::PerTeam(tmember), [&] () {
               nflx(m,n) += 1;
             });
-          } else if (v==1) {
+          } else if (v==1 && !(edge_pass)) {
             Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,nj),[&](const int idx){
               int j = idx + jl;
               flx.x2e(m,kl,j,il) += rbuf[n].flux(m,ndat*v + (j-jl));
@@ -631,16 +650,87 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
             Kokkos::single(Kokkos::PerTeam(tmember), [&] () {
               nflx(m,n) += 1;
             });
-            Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,ni),[&](const int idx){
-              int i = idx + il;
-              flx.x1e(m,kl,jl,i) += rbuf[n].flux(m,ndat*v + i-il);
-            });
+            if (!(edge_pass)) {
+              Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,ni),
+              [&](const int idx){
+                int i = idx + il;
+                flx.x1e(m,kl,jl,i) += rbuf[n].flux(m,ndat*v + i-il);
+              });
+            }
           }
         }
       }  // end if-neighbor-exists block
       }
       tmember.team_barrier();
     }    // end for loop over n
+
+    if (!(edge_pass) || (v < 2 && !(three_d))) return;
+
+    // Edge pass: contribution of same-level neighbor nn to the EMF at (k,j,i) on a
+    // MeshBlock edge, or zero if there is none (or it is excluded at shearing boundaries)
+    auto contrib = [&](const int nn, const int k, const int j, const int i) -> Real {
+      if ((nghbr.d_view(m,nn).gid < 0) || (nghbr.d_view(m,nn).lev != mblev.d_view(m))) {
+        return 0.0;
+      }
+      bool inner = (nn==0)||(nn==16)||(nn==20)||(nn==32)||(nn==33)||(nn==36)||(nn==37);
+      bool outer = (nn==4)||(nn==18)||(nn==22)||(nn==34)||(nn==35)||(nn==38)||(nn==39);
+      if ((inner && (mbbcs.d_view(m,0) == BoundaryFlag::shear_periodic)) ||
+          (outer && (mbbcs.d_view(m,1) == BoundaryFlag::shear_periodic))) {
+        return 0.0;
+      }
+      const auto &ib = rbuf[nn].iflux_same[v];
+      const int ni = ib.bie - ib.bis + 1;
+      const int nj = ib.bje - ib.bjs + 1;
+      int idx;
+      if (nn < 8) {                         // x1face
+        idx = (j - ib.bjs) + nj*(k - ib.bks);
+      } else if (nn < 16) {                 // x2face
+        idx = (i - ib.bis) + ni*(k - ib.bks);
+      } else if (nn < 24) {                 // x1x2 edge
+        idx = k - ib.bks;
+      } else if (nn < 32) {                 // x3face
+        idx = (i - ib.bis) + ni*(j - ib.bjs);
+      } else if (nn < 40) {                 // x3x1 edge
+        idx = j - ib.bjs;
+      } else {                              // x2x3 edge
+        idx = i - ib.bis;
+      }
+      return rbuf[nn].flux(m, rbuf[nn].iflxs_ndat*v + idx);
+    };
+
+    // The four edges parallel to component v. Bit 0 of e selects the side of the edge
+    // along the first transverse axis (a), bit 1 the side along the second (b).
+    for (int e=0; e<4; ++e) {
+      const bool pa = (e & 1), pb = (e & 2);
+      if (v == 2) {                     // x3e on x1x2 edges
+        const int i = pa ? indcs.ie+1 : indcs.is, j = pb ? indcs.je+1 : indcs.js;
+        const int na = pa ? 4 : 0, nb = pb ? 12 : 8, ne = 16 + 2*pa + 4*pb;
+        const int nk = indcs.ke - indcs.ks + 1;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,nk),[&](const int idx){
+          const int k = idx + indcs.ks;
+          flx.x3e(m,k,j,i) = (flx.x3e(m,k,j,i) + contrib(ne,k,j,i))
+                           + (contrib(na,k,j,i) + contrib(nb,k,j,i));
+        });
+      } else if (v == 1) {              // x2e on x3x1 edges
+        const int i = pa ? indcs.ie+1 : indcs.is, k = pb ? indcs.ke+1 : indcs.ks;
+        const int na = pa ? 4 : 0, nb = pb ? 28 : 24, ne = 32 + 2*pa + 4*pb;
+        const int nj = indcs.je - indcs.js + 1;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,nj),[&](const int idx){
+          const int j = idx + indcs.js;
+          flx.x2e(m,k,j,i) = (flx.x2e(m,k,j,i) + contrib(ne,k,j,i))
+                           + (contrib(na,k,j,i) + contrib(nb,k,j,i));
+        });
+      } else {                          // x1e on x2x3 edges
+        const int j = pa ? indcs.je+1 : indcs.js, k = pb ? indcs.ke+1 : indcs.ks;
+        const int na = pa ? 12 : 8, nb = pb ? 28 : 24, ne = 40 + 2*pa + 4*pb;
+        const int ni = indcs.ie - indcs.is + 1;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember,ni),[&](const int idx){
+          const int i = idx + indcs.is;
+          flx.x1e(m,k,j,i) = (flx.x1e(m,k,j,i) + contrib(ne,k,j,i))
+                           + (contrib(na,k,j,i) + contrib(nb,k,j,i));
+        });
+      }
+    }
   });    // end par_for_outer
 
   return;
