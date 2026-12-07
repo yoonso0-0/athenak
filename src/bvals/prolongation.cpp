@@ -620,23 +620,24 @@ void MeshBoundaryValuesFC::FillCoarseInBndryFC(DvceFaceFld4D<Real> &b,
             } else if (v==1) {
               cb.x2f(m,kl,j,i) = 0.5*(b.x2f(m,kl,fj,fi) + b.x2f(m,kl,fj,fi+1));
             } else {
-              Real b3c = 0.25*(b.x3f(m,kl,fj  ,fi) + b.x3f(m,kl,fj  ,fi+1)
-                             + b.x3f(m,kl,fj+1,fi) + b.x3f(m,kl,fj+1,fi+1));
+              // diagonal pairs first: bitwise invariant under in-plane reflections
+              Real b3c = 0.25*((b.x3f(m,kl,fj,fi  ) + b.x3f(m,kl,fj+1,fi+1))
+                             + (b.x3f(m,kl,fj,fi+1) + b.x3f(m,kl,fj+1,fi  )));
               cb.x3f(m,kl  ,j,i) = b3c;
               cb.x3f(m,kl+1,j,i) = b3c;
             }
 
-          // restrict in 3D
+          // restrict in 3D, diagonal pairs of the four fine faces first
           } else {
             if (v==0) {
-              cb.x1f(m,k,j,i) = 0.25*(b.x1f(m,fk  ,fj,fi) + b.x1f(m,fk  ,fj+1,fi)
-                                    + b.x1f(m,fk+1,fj,fi) + b.x1f(m,fk+1,fj+1,fi));
+              cb.x1f(m,k,j,i) = 0.25*((b.x1f(m,fk,fj  ,fi) + b.x1f(m,fk+1,fj+1,fi))
+                                    + (b.x1f(m,fk,fj+1,fi) + b.x1f(m,fk+1,fj  ,fi)));
             } else if (v==1) {
-              cb.x2f(m,k,j,i) = 0.25*(b.x2f(m,fk  ,fj,fi) + b.x2f(m,fk  ,fj,fi+1)
-                                    + b.x2f(m,fk+1,fj,fi) + b.x2f(m,fk+1,fj,fi+1));
+              cb.x2f(m,k,j,i) = 0.25*((b.x2f(m,fk,fj,fi  ) + b.x2f(m,fk+1,fj,fi+1))
+                                    + (b.x2f(m,fk,fj,fi+1) + b.x2f(m,fk+1,fj,fi  )));
             } else {
-              cb.x3f(m,k,j,i) = 0.25*(b.x3f(m,fk,fj  ,fi) + b.x3f(m,fk,fj  ,fi+1)
-                                    + b.x3f(m,fk,fj+1,fi) + b.x3f(m,fk,fj+1,fi+1));
+              cb.x3f(m,k,j,i) = 0.25*((b.x3f(m,fk,fj  ,fi) + b.x3f(m,fk,fj+1,fi+1))
+                                    + (b.x3f(m,fk,fj+1,fi) + b.x3f(m,fk,fj  ,fi+1)));
             }
           }
         });
