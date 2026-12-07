@@ -6,12 +6,9 @@
 # are in these units. The collision parameters in <problem> are given in
 # physical units (noted per line) and converted using smbh_mass.
 #
-# <hydro>/eos = lte_gas_rad is required: the fitted debris energy includes
-# trapped LTE photons. The radiation constant comes from <problem>/density_scale
-# and mu. pfloor and pexcise are total (gas plus photon) pressures, and gamma is
-# the gas-only index (5/3 for ionized gas). With gamma = 4/3 gas and photons
-# both have p = e/3, so the dynamics match an ideal gas and only the
-# temperature changes.
+# <hydro>/eos = ideal is required. The fitted debris energy includes trapped
+# photons, so gamma = 4/3 treats the debris as radiation dominated (and matches
+# the dynamics of the lte_gas_rad EOS with gamma = 4/3); use 5/3 for gas only.
 
 <comment>
 problem   = Collision debris accretion onto a Kerr black hole
@@ -60,12 +57,12 @@ dexcise     = 1.0e-8     # density inside excision (initial and every step)
 pexcise     = 0.333e-10  # pressure inside excision (initial and every step)
 
 <hydro>
-eos         = lte_gas_rad  # required: gas plus trapped LTE photons
+eos         = ideal      # required: ideal gas, p = (gamma - 1) e
 reconstruct = ppm4       # spatial reconstruction method
 rsolver     = hlle       # Riemann-solver to be used
 dfloor      = 1.0e-10    # floor on density rho; also the initial background outside excision
-pfloor      = 1.0e-18    # total pressure floor; also the initial background outside excision
-gamma       = 1.6666666666666667  # gas-only adiabatic index (5/3 for ionized gas)
+pfloor      = 1.0e-18    # pressure floor; also the initial background outside excision
+gamma       = 1.3333333333333333  # adiabatic index; 4/3 since the fitted u includes photons
 fofc        = true       # Enable first order flux correction
 gamma_max   = 20.0       # Enable ceiling on Lorentz factor
 
@@ -82,7 +79,7 @@ collision_type = main_sequence    # main_sequence (default) or giant; picks the 
 b             = 0.1               # collision parameter; debris u and T scale as b/0.1
 M_total       = 1.0               # debris mass parameter [M_sun]; the profile holds 4/3 M_total
 density_scale = 1.0e-6            # physical density of code rho = 1 [g/cm^3]
-mu            = 0.6               # mean molecular weight (default 0.6); p_gas = rho k_B T / (mu m_u)
+mu            = 0.6               # mean molecular weight (default 0.6); only for the reported temperature
 
 # Initial debris profile, with r the distance from x_coll:
 #   velocity  v_coll, plus homologous expansion v^r = vr_peak r / r_peak
@@ -98,7 +95,7 @@ mu            = 0.6               # mean molecular weight (default 0.6); p_gas =
 #             where t = t_minus_tcoll [days], v = v_rel / (1e4 km/s) and
 #             R_eff = sqrt(R1 R2) [R_sun]
 #   The fitted temperature is only printed at startup, next to the
-#   temperature the EOS assigns to rho u.
+#   ideal-gas temperature p mu m_u / (rho k_B) of rho u.
 
 # Flux, volume, and global diagnostics -> <basename>.user.flux<n>.hst,
 # .user.volume.hst, .user.global.hst

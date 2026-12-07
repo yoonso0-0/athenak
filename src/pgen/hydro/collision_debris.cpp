@@ -18,7 +18,8 @@
 //!   - density:    uniform core inside r_break_rho = 0.09 r_peak, falling as
 //!                 r^-8 outside
 //!   - energy:     rho * u, with u the fitted specific internal energy of gas
-//!                 plus photons (see MakeDebrisFit)
+//!                 plus photons (see MakeDebrisFit), taken as the ideal-gas
+//!                 internal energy
 //!   - the fitted temperature is only printed in the startup report
 //!   - background: at rest on the <hydro> floors wherever the debris density
 //!                 is at or below dfloor (r >= r_dfloor)
@@ -26,10 +27,8 @@
 //! <problem> options for the initial data:
 //!   - collision_type: main_sequence (default) or giant picks the u and T
 //!                 fits; giant also needs the stellar radii R1, R2 [R_sun]
-//!   - tfloor_kelvin (optional): temperature floor in K; overrides
-//!                 <hydro>/tfloor
-//! Requires <hydro>/eos = lte_gas_rad (gas plus trapped blackbody photons),
-//! because the fitted u includes the photons.
+//! Requires <hydro>/eos = ideal, p = (gamma - 1) e. The fitted u includes the
+//! trapped photons, so gamma = 4/3 treats the debris as radiation dominated.
 //!
 //! Flux diagnostics (<problem>/user_hist = true):
 //!   - one history file <basename>.user.flux<n>.hst per surface: flux0 on the
@@ -69,7 +68,6 @@
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/eos.hpp"
-#include "eos/lte_gas_rad.hpp"
 #include "geodesic-grid/spherical_grid.hpp"
 #include "globals.hpp"
 #include "hydro/hydro.hpp"
@@ -386,23 +384,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     std::exit(EXIT_FAILURE);
   }
   auto *phydro = pmbp->phydro;
-  // Optional temperature floor in kelvin, converted with <problem>/mu;
-  // overrides <hydro>/tfloor. Set on restarts too, since the EOS floors are
-  // re-read from input.
-  if (pin->DoesParameterExist("problem", "tfloor_kelvin")) {
-    const Real mu = pin->GetOrAddReal("problem", "mu", 0.6);
-    const Real t_kelvin = pin->GetReal("problem", "tfloor_kelvin");
-    if (!(t_kelvin >= 0.0 && std::isfinite(t_kelvin))) {
-      Fatal("<problem>/tfloor_kelvin must be finite and nonnegative.");
-    }
-    phydro->peos->eos_data.tfloor = t_kelvin * KelvinToCode(mu);
-  }
   const auto eos = phydro->peos->eos_data;
-  // The fitted u includes the trapped photons, so the EOS must too.
-  if (!eos.is_lte_gas_rad || !std::isfinite(eos.gamma) || eos.gamma <= 1.0) {
-    Fatal("collision_debris requires <hydro>/eos = lte_gas_rad with "
-          "gamma > 1.");
+  if (!eos.is_ideal || !std::isfinite(eos.gamma) || eos.gamma <= 1.0) {
+    Fatal("collision_debris requires <hydro>/eos = ideal with gamma > 1.");
   }
+  const Real gm1 = eos.gamma - 1.0;
 
   // Callbacks and flux surfaces are set up on restarts too.
   user_bcs_func = NoInflowBoundary;
@@ -493,19 +479,16 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // Startup report (rank 0):
   //   - inputs and derived debris scales
   //   - at r_dfloor, the debris temperature next to the temperature the
-  //     <hydro> floors imply at dfloor
+  //     <hydro> floors imply at dfloor (ideal-gas T = p mu m_u / (rho k_B))
   //   - a fatal error if r_dfloor < r_peak, else a warning if
   //     r_coll < r_dfloor
   if (global_variable::my_rank == 0) {
-    const Real theta_p =
-        lte::TemperatureFromPressure(eos, eos.dfloor, eos.pfloor);
-    const Real t_floor = fmax(theta_p, eos.tfloor) / debris.kelvin_to_code;
-    // Temperature [K] the EOS assigns to debris of density rho at distance r,
-    // from the fitted u (the initial data), to set beside the fitted T.
-    auto lte_temperature = [&](const Real r, const Real rho) {
-      return lte::Temperature(rho * DebrisSpecificEnergy(r, fit),
-                              rho / (eos.gamma - 1.0), eos.arad) /
-             debris.kelvin_to_code;
+    const Real t_floor = eos.pfloor / eos.dfloor / debris.kelvin_to_code;
+    // Ideal-gas temperature [K] of debris at distance r, p/rho = (gamma-1) u
+    // from the fitted u (the initial data), to set beside the fitted T. All of
+    // p counts as gas pressure, so with photons in u this overestimates T.
+    auto eos_temperature = [&](const Real r) {
+      return gm1 * DebrisSpecificEnergy(r, fit) / debris.kelvin_to_code;
     };
     std::ostringstream msg;
     msg << std::scientific << std::setprecision(4);
@@ -567,30 +550,26 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     row("T0 inside r_break_T (incl. b/0.1)", fit.t0_in, "K");
     row("T0 outside r_break_T", fit.t0_out, "K");
     row("T_min", fit.t_min, "K");
-    row("LTE radiation constant", eos.arad, "code units");
-    section("Fitted T beside the EOS temperature T_LTE(u):");
+    row("gamma", eos.gamma, "");
+    section("Fitted T beside the ideal-gas temperature T_EOS(u):");
     for (const Real r : {0.5 * r_break_rho, r_break_rho, r_peak}) {
-      const Real rho = (r < r_break_rho)
-                           ? rho_core
-                           : rho_core * std::pow(r_break_rho / r, 8.0);
       const Real t_fit = DebrisTemperature(r, fit);
-      const Real t_lte = lte_temperature(r, rho);
+      const Real t_eos = eos_temperature(r);
       msg << "  r / r_break_rho = " << std::setw(11) << r / r_break_rho
-          << ":  T fit " << std::setw(11) << t_fit << " K,  T_LTE(u) "
-          << std::setw(11) << t_lte << " K" << std::endl;
+          << ":  T fit " << std::setw(11) << t_fit << " K,  T_EOS(u) "
+          << std::setw(11) << t_eos << " K" << std::endl;
     }
     section("<hydro> floors:");
     row("dfloor", eos.dfloor, "");
     row("pfloor", eos.pfloor, "");
-    row("tfloor", eos.tfloor, "");
     if (rho_core > eos.dfloor) {
-      const Real t_debris = lte_temperature(r_dfloor, eos.dfloor);
+      const Real t_debris = eos_temperature(r_dfloor);
       section("Where the debris density falls to dfloor:");
       row("distance from x_coll, r_dfloor", r_dfloor, "r_g");
       row("  in units of r_break_rho", r_dfloor / r_break_rho, "");
       row("  in units of r_peak", r_dfloor / r_peak, "");
       row("|x_coll| / r_dfloor", r_coll / r_dfloor, "");
-      row("debris temperature T_LTE(u)", t_debris, "K");
+      row("debris temperature T_EOS(u)", t_debris, "K");
       row("  fitted T (report only)", DebrisTemperature(r_dfloor, fit), "K");
       row("floor temperature T_floor", t_floor, "K");
       row("T_floor / T_debris", t_floor / t_debris, "");
@@ -600,7 +579,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       row("floor temperature T_floor", t_floor, "K");
     }
     msg << std::fixed << std::setprecision(2)
-        << "  (T = p_gas mu m_u / (rho k_B), mu = " << debris.mu << ")" << std::endl
+        << "  (T = p mu m_u / (rho k_B), mu = " << debris.mu << ")" << std::endl
         << rule << std::endl
         << std::endl;
     std::cout << msg.str();
@@ -643,12 +622,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const int ks = indcs.ks, ke = indcs.ke;
   const int nhydro = phydro->nhydro;
   const int nvars = nhydro + phydro->nscalars;
-  Real eint_excise = 0.0;
-  if (coord.bh_excise) {
-    eint_excise =
-        lte::InternalEnergyFromPressure(eos, coord.dexcise, coord.pexcise);
-  }
-  const Real eint_background = lte::InternalEnergyFloor(eos, eos.dfloor);
+  const Real eint_excise = coord.pexcise / gm1;
+  const Real eint_floor = eos.pfloor / gm1;
   const auto &size = pmbp->pmb->mb_size;
   const auto &excised = pmbp->pcoord->excision_floor;
   auto &w0 = phydro->w0;
@@ -672,7 +647,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
           eint = eint_excise;
         } else {
           rho = eos.dfloor;
-          eint = eint_background;
+          eint = eint_floor;
         }
         Real uu1 = 0.0, uu2 = 0.0, uu3 = 0.0;
 
@@ -694,8 +669,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         }
         if (!is_excised && rho_debris > eos.dfloor) {
           rho = rho_debris;
-          eint = fmax(lte::InternalEnergyFloor(eos, rho),
-                      rho * DebrisSpecificEnergy(r, fit));
+          eint = fmax(eint_floor, rho * DebrisSpecificEnergy(r, fit));
           // v^i is the normal-observer 3-velocity; the two terms add
           // linearly since both are << c. The primitive is u^i = W v^i with
           // W = 1 / sqrt(1 - gamma_ij v^i v^j).
@@ -916,13 +890,8 @@ void AccretionFluxes(HistoryData *pdata, Mesh *pm) {
     Real glower[4][4], gupper[4][4];
     ComputeMetricAndInverse(x, y, z, minkowski, spin, glower, gupper);
 
-    Real rho = grid.interp_vals.h_view(n, IDN);
-    Real eint = grid.interp_vals.h_view(n, IEN);
-    if (eos.is_lte_gas_rad) {
-      // Lagrange interpolation can undershoot near steep gradients.
-      rho = fmax(rho, 0.0);
-      eint = fmax(eint, 0.0);
-    }
+    const Real rho = grid.interp_vals.h_view(n, IDN);
+    const Real eint = grid.interp_vals.h_view(n, IEN);
     const Real uu[3] = {
         grid.interp_vals.h_view(n, IVX), grid.interp_vals.h_view(n, IVY),
         (mirrored ? -1.0 : 1.0) * grid.interp_vals.h_view(n, IVZ)};
@@ -948,9 +917,7 @@ void AccretionFluxes(HistoryData *pdata, Mesh *pm) {
     const Real u_phi = -y * ucov[1] + x * ucov[2];
     const Real area =
         (SQR(r) + SQR(spin * std::cos(theta))) * grid.solid_angles.h_view(n);
-    const Real enthalpy = eos.is_lte_gas_rad
-        ? lte::EnthalpyDensity(eos, rho, eint, lte::Pressure(eos, rho, eint))
-        : rho + eos.gamma * eint;
+    const Real enthalpy = rho + eos.gamma * eint;
     pdata->hdata[0] -= rho * ur * area;
     pdata->hdata[1] -= enthalpy * ur * ucov[0] * area;
     pdata->hdata[2] += enthalpy * ur * u_phi * area;
@@ -1160,9 +1127,7 @@ void GlobalIntegrals(HistoryData *pdata, Mesh *pm) {
           for (int a = 0; a < 3; ++a)
             u_t +=
                 glower[0][a + 1] * (uu[a] - alpha * lorentz * gupper[0][a + 1]);
-          const Real enthalpy = eos.is_lte_gas_rad
-              ? lte::EnthalpyDensity(eos, rho, eint, lte::Pressure(eos, rho, eint))/rho
-              : 1.0 + eos.gamma*eint/rho;
+          const Real enthalpy = 1.0 + eos.gamma * eint / rho;
           // 0 for Bernoulli-bound gas, 1 for unbound
           const int unbound = (-enthalpy * u_t < 1.0) ? 0 : 1;
           // The density floor leaves rho = dfloor exactly; such cells enter

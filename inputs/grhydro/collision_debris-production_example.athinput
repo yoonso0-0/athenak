@@ -59,12 +59,12 @@ dexcise     = 1.0e-8     # density inside excision (initial and every step)
 pexcise     = 0.333e-10  # pressure inside excision (initial and every step)
 
 <hydro>
-eos         = lte_gas_rad  # required: gas plus trapped LTE photons (uses density_scale, mu)
+eos         = ideal      # required: ideal gas, p = (gamma - 1) e
 reconstruct = ppm4       # spatial reconstruction method
 rsolver     = hlle       # Riemann-solver to be used
 dfloor      = 1.0e-9     # floor on density rho; also the initial background outside excision
-pfloor      = 1.0e-18    # pressure floor (total pressure with LTE)
-gamma       = 1.6666666666666667  # gas-only adiabatic index (5/3 for ionized gas)
+pfloor      = 1.0e-18    # pressure floor; also the initial background outside excision
+gamma       = 1.3333333333333333  # adiabatic index; 4/3 since the fitted u includes photons
 fofc        = true       # Enable first order flux correction
 gamma_max   = 20.0       # Enable ceiling on Lorentz factor
 
@@ -82,7 +82,7 @@ collision_type = main_sequence    # main_sequence (default) or giant; picks the 
 b             = 0.1               # collision parameter; debris u and T scale as b/0.1
 M_total       = 1.9               # debris mass parameter [M_sun]; the profile holds 4/3 M_total
 density_scale = 1.0e-6            # physical density of code rho = 1 [g/cm^3]
-mu            = 0.6               # mean molecular weight (default 0.6); p_gas = rho k_B T / (mu m_u)
+mu            = 0.6               # mean molecular weight (default 0.6); only for the reported temperature
 
 # Flux, volume, and global diagnostics -> <basename>.user.flux<n>.hst,
 # .user.volume.hst, .user.global.hst
