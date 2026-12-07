@@ -27,7 +27,9 @@ namespace mhd {
 KOKKOS_INLINE_FUNCTION
 void SingleStateLLF_MHD(const MHDPrim1D &wl, const MHDPrim1D &wr, const Real &bxi,
                         const EOS_Data &eos, MHDCons1D &flux) {
-  // Compute sum of L/R fluxes
+  // Compute sum of L/R fluxes. Each L term is added together with its R counterpart,
+  // so that a mirror of the state (L<->R, vx->-vx, bx->-bx) gives an exactly negated
+  // or unchanged flux.
   Real qa = wl.d*wl.vx;
   Real qb = wr.d*wr.vx;
   Real qc = 0.5*(SQR(wl.by) + SQR(wl.bz) - SQR(bxi));
@@ -35,7 +37,7 @@ void SingleStateLLF_MHD(const MHDPrim1D &wl, const MHDPrim1D &wr, const Real &bx
 
   MHDCons1D fsum;
   fsum.d  = qa       + qb;
-  fsum.mx = qa*wl.vx + qb*wr.vx + qc + qd;
+  fsum.mx = qa*wl.vx + qb*wr.vx + (qc + qd);
   fsum.my = qa*wl.vy + qb*wr.vy - bxi*(wl.by + wr.by);
   fsum.mz = qa*wl.vz + qb*wr.vz - bxi*(wl.bz + wr.bz);
   fsum.by = wl.by*wl.vx + wr.by*wr.vx - bxi*(wl.vy + wr.vy);
@@ -49,8 +51,7 @@ void SingleStateLLF_MHD(const MHDPrim1D &wl, const MHDPrim1D &wr, const Real &bx
     er = wr.e + 0.5*wr.d*(SQR(wr.vx)+SQR(wr.vy)+SQR(wr.vz)) + qd + SQR(bxi);
     fsum.mx += (pl + pr);
     fsum.e  = (el + pl + qc)*wl.vx + (er + pr + qd)*wr.vx;
-    fsum.e  -= bxi*(wl.by*wl.vy + wl.bz*wl.vz);
-    fsum.e  -= bxi*(wr.by*wr.vy + wr.bz*wr.vz);
+    fsum.e  -= bxi*((wl.by*wl.vy + wl.bz*wl.vz) + (wr.by*wr.vy + wr.bz*wr.vz));
   } else {
     fsum.mx += SQR(eos.iso_cs)*(wl.d + wr.d);
     fsum.e   = 0.0;
