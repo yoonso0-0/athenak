@@ -1344,8 +1344,9 @@ void MeshRefinement::RestrictFC(DvceFaceFld4D<Real> &b, DvceFaceFld4D<Real> &cb)
           0.5*(b.x2f(m,cks,finej+2,finei) + b.x2f(m,cks,finej+2,finei+1));
       }
       // restrict B3
-      Real b3coarse = 0.25*(b.x3f(m,cks,finej  ,finei) + b.x3f(m,cks,finej  ,finei+1)
-                          + b.x3f(m,cks,finej+1,finei) + b.x3f(m,cks,finej+1,finei+1));
+      // diagonal pairs first: bitwise invariant under in-plane reflections
+      Real b3coarse = 0.25*((b.x3f(m,cks,finej,finei  ) + b.x3f(m,cks,finej+1,finei+1))
+                          + (b.x3f(m,cks,finej,finei+1) + b.x3f(m,cks,finej+1,finei  )));
       cb.x3f(m,cks  ,j,i) = b3coarse;
       cb.x3f(m,cks+1,j,i) = b3coarse;
     });
@@ -1357,32 +1358,31 @@ void MeshRefinement::RestrictFC(DvceFaceFld4D<Real> &b, DvceFaceFld4D<Real> &cb)
       int finei = 2*i - cis;  // correct when cis=is
       int finej = 2*j - cjs;  // correct when cjs=js
       int finek = 2*k - cks;  // correct when cks=ks
-      // restrict B1
+      // restrict B1, B2, B3: diagonal pairs of the four fine faces first, so that the
+      // sums are bitwise invariant under reflections in the plane of the face
       cb.x1f(m,k,j,i) =
-        0.25*(b.x1f(m,finek  ,finej,finei) + b.x1f(m,finek  ,finej+1,finei)
-            + b.x1f(m,finek+1,finej,finei) + b.x1f(m,finek+1,finej+1,finei));
+        0.25*((b.x1f(m,finek,finej  ,finei) + b.x1f(m,finek+1,finej+1,finei))
+            + (b.x1f(m,finek,finej+1,finei) + b.x1f(m,finek+1,finej  ,finei)));
       if (i==cie) {
         cb.x1f(m,k,j,i+1) =
-          0.25*(b.x1f(m,finek  ,finej,finei+2) + b.x1f(m,finek  ,finej+1,finei+2)
-              + b.x1f(m,finek+1,finej,finei+2) + b.x1f(m,finek+1,finej+1,finei+2));
+          0.25*((b.x1f(m,finek,finej  ,finei+2) + b.x1f(m,finek+1,finej+1,finei+2))
+              + (b.x1f(m,finek,finej+1,finei+2) + b.x1f(m,finek+1,finej  ,finei+2)));
       }
-      // restrict B2
       cb.x2f(m,k,j,i) =
-        0.25*(b.x2f(m,finek  ,finej,finei) + b.x2f(m,finek  ,finej,finei+1)
-            + b.x2f(m,finek+1,finej,finei) + b.x2f(m,finek+1,finej,finei+1));
+        0.25*((b.x2f(m,finek,finej,finei  ) + b.x2f(m,finek+1,finej,finei+1))
+            + (b.x2f(m,finek,finej,finei+1) + b.x2f(m,finek+1,finej,finei  )));
       if (j==cje) {
         cb.x2f(m,k,j+1,i) =
-          0.25*(b.x2f(m,finek  ,finej+2,finei) + b.x2f(m,finek  ,finej+2,finei+1)
-              + b.x2f(m,finek+1,finej+2,finei) + b.x2f(m,finek+1,finej+2,finei+1));
+          0.25*((b.x2f(m,finek,finej+2,finei  ) + b.x2f(m,finek+1,finej+2,finei+1))
+              + (b.x2f(m,finek,finej+2,finei+1) + b.x2f(m,finek+1,finej+2,finei  )));
       }
-      // restrict B3
       cb.x3f(m,k,j,i) =
-        0.25*(b.x3f(m,finek,finej  ,finei) + b.x3f(m,finek,finej  ,finei+1)
-            + b.x3f(m,finek,finej+1,finei) + b.x3f(m,finek,finej+1,finei+1));
+        0.25*((b.x3f(m,finek,finej  ,finei) + b.x3f(m,finek,finej+1,finei+1))
+            + (b.x3f(m,finek,finej+1,finei) + b.x3f(m,finek,finej  ,finei+1)));
       if (k==cke) {
         cb.x3f(m,k+1,j,i) =
-          0.25*(b.x3f(m,finek+2,finej  ,finei) + b.x3f(m,finek+2,finej  ,finei+1)
-              + b.x3f(m,finek+2,finej+1,finei) + b.x3f(m,finek+2,finej+1,finei+1));
+          0.25*((b.x3f(m,finek+2,finej  ,finei) + b.x3f(m,finek+2,finej+1,finei+1))
+              + (b.x3f(m,finek+2,finej+1,finei) + b.x3f(m,finek+2,finej  ,finei+1)));
       }
     });
   }
