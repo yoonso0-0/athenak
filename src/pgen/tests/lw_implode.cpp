@@ -16,22 +16,24 @@
 #include "mesh/mesh.hpp"
 #include "eos/eos.hpp"
 #include "hydro/hydro.hpp"
+#include "mhd/mhd.hpp"
 #include "pgen/pgen.hpp"
 
 //----------------------------------------------------------------------------------------
 //! \fn void MeshBlock::LWImplode_()
-//  \brief Problem Generator for LW Implosion test
+//  \brief Problem Generator for LW Implosion test (Hydro, or MHD in a uniform field)
 
 void ProblemGenerator::LWImplode(ParameterInput *pin, const bool restart) {
   if (restart) return;
 
   MeshBlockPack *pmbp = pmy_mesh_->pmb_pack;
-  if (pmbp->phydro == nullptr) {
+  if (pmbp->phydro == nullptr && pmbp->pmhd == nullptr) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "LW Implosion test can only be run in Hydro, but no <hydro> block "
-              << "in input file" << std::endl;
+              << "LW Implosion test can only be run in Hydro or MHD, but no <hydro> or "
+              << "<mhd> block in input file" << std::endl;
     exit(EXIT_FAILURE);
   }
+  const bool is_mhd = (pmbp->pmhd != nullptr);
   Real d_in = pin->GetReal("problem","d_in");
   Real p_in = pin->GetReal("problem","p_in");
 
@@ -54,15 +56,22 @@ void ProblemGenerator::LWImplode(ParameterInput *pin, const bool restart) {
   Real sphere_override_pres =
       pin->GetOrAddReal("problem", "sphere_override_pres", p_in);
 
+  // With MHD, a uniform magnetic field (b0_x1, b0_x2, b0_x3) threads the domain
+  Real b0_x1 = pin->GetOrAddReal("problem", "b0_x1", 0.0);
+  Real b0_x2 = pin->GetOrAddReal("problem", "b0_x2", 0.0);
+  Real b0_x3 = pin->GetOrAddReal("problem", "b0_x3", 0.0);
+
   // capture variables for kernel
-  Real gm1 = pmbp->phydro->peos->eos_data.gamma - 1.0;
+  Real gm1 = (is_mhd ? pmbp->pmhd->peos->eos_data.gamma
+                     : pmbp->phydro->peos->eos_data.gamma) - 1.0;
   auto &indcs = pmy_mesh_->mb_indcs;
   int &is = indcs.is; int &ie = indcs.ie;
   int &js = indcs.js; int &je = indcs.je;
   int &ks = indcs.ks; int &ke = indcs.ke;
-  int &nscalars = pmbp->phydro->nscalars;
-  int &nhydro = pmbp->phydro->nhydro;
-  auto &u0 = pmbp->phydro->u0;
+  int nscalars = is_mhd ? pmbp->pmhd->nscalars : pmbp->phydro->nscalars;
+  int nhydro = is_mhd ? pmbp->pmhd->nmhd : pmbp->phydro->nhydro;
+  auto &u0 = is_mhd ? pmbp->pmhd->u0 : pmbp->phydro->u0;
+  Real e_mag = is_mhd ? 0.5*(b0_x1*b0_x1 + b0_x2*b0_x2 + b0_x3*b0_x3) : 0.0;
   auto &size = pmbp->pmb->mb_size;
   Real x2min_mesh = pmy_mesh_->mesh_size.x2min;
   Real x2max_mesh = pmy_mesh_->mesh_size.x2max;
@@ -114,7 +123,21 @@ void ProblemGenerator::LWImplode(ParameterInput *pin, const bool restart) {
       u0(m,IEN,k,j,i) = sphere_override_pres/gm1;
       if (nscalars > 0) u0(m,nhydro,k,j,i) = sphere_override_dens;
     }
+    u0(m,IEN,k,j,i) += e_mag;
   });
+
+  if (is_mhd) {
+    auto &b0 = pmbp->pmhd->b0;
+    par_for("pgen_lw_implode_b", DevExeSpace(),0,(pmbp->nmb_thispack-1),ks,ke,js,je,
+            is,ie, KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      b0.x1f(m,k,j,i) = b0_x1;
+      b0.x2f(m,k,j,i) = b0_x2;
+      b0.x3f(m,k,j,i) = b0_x3;
+      if (i == ie) b0.x1f(m,k,j,i+1) = b0_x1;
+      if (j == je) b0.x2f(m,k,j+1,i) = b0_x2;
+      if (k == ke) b0.x3f(m,k+1,j,i) = b0_x3;
+    });
+  }
 
   return;
 }
