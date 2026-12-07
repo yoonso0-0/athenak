@@ -1,4 +1,5 @@
-# Positive octant of a Newtonian n=1 Lane-Emden star with fixed analytic gravity.
+# Upper half (z >= 0) of a Newtonian n=1 Lane-Emden star with fixed analytic gravity,
+# tidally perturbed by an orbiting companion.
 # Build with -DPROBLEM=hydro/lane_emden.
 
 <job>
@@ -6,15 +7,15 @@ basename = lane_emden
 
 <mesh>
 nghost = 3
-nx1    = 32
-x1min  = 0.0
+nx1    = 64
+x1min  = -1.5
 x1max  = 1.5
-ix1_bc = reflect
+ix1_bc = diode
 ox1_bc = diode
-nx2    = 32
-x2min  = 0.0
+nx2    = 64
+x2min  = -1.5
 x2max  = 1.5
-ix2_bc = reflect
+ix2_bc = diode
 ox2_bc = diode
 nx3    = 32
 x3min  = 0.0
@@ -40,6 +41,7 @@ gamma       = 2.0
 reconstruct = plm
 rsolver     = llf
 fofc        = true
+nscalars    = 1        # tracer of the initial radius
 dfloor      = 1.0e-8   # below the atmosphere density for the parameters below
 pfloor      = 1.0e-10  # below the atmosphere pressure for the parameters below
 
@@ -50,6 +52,9 @@ gravitational_constant = 1.0
 atmosphere_pressure_fraction = 1.0e-6  # transition pressure / central pressure
 # Atmosphere P/rho in units of GM/R. 0.5 equals the central P/rho, so the centre sets dt.
 atmosphere_temperature_fraction = 0.5
+# Point-mass companion on a circular Keplerian orbit in the z = 0 plane.
+companion_mass_ratio = 1.0  # M'/M; zero turns it off
+companion_separation = 4.0  # in units of R
 
 <output1>
 file_type   = hst
