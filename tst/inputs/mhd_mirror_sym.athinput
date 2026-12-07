@@ -1,0 +1,101 @@
+# AthenaK input file: bitwise mirror symmetry of 3D MHD (spherical blast in a uniform
+# field along x3) on a domain symmetric about the origin.
+#
+# The data are symmetric under the reflections x1 -> -x1 and x2 -> -x2 with B a polar
+# vector (the normal component flips, as with reflecting BCs), and under x3 -> -x3 with
+# B a pseudovector (the tangential components flip); ideal MHD is invariant under
+# B -> -B, so both are symmetries. See tst/test_suite/nr/test_nr_mhd_mirror_sym_cpu.py.
+#
+# <mesh_refinement>/refinement selects a uniform grid (none), the nested
+# <refined_region> blocks (static), or the <amr_criterion1> slope criterion (adaptive).
+
+<comment>
+problem   = MHD mirror-symmetry regression test
+
+<job>
+basename  = MHDMirrorSym
+
+<mesh>
+nghost    = 2          # Number of ghost cells
+nx1       = 32         # Number of zones in X1-direction
+x1min     = -0.5       # minimum value of X1
+x1max     = 0.5        # maximum value of X1
+ix1_bc    = periodic   # inner-X1 boundary flag
+ox1_bc    = periodic   # outer-X1 boundary flag
+
+nx2       = 32         # Number of zones in X2-direction
+x2min     = -0.5       # minimum value of X2
+x2max     = 0.5        # maximum value of X2
+ix2_bc    = periodic   # inner-X2 boundary flag
+ox2_bc    = periodic   # outer-X2 boundary flag
+
+nx3       = 32         # Number of zones in X3-direction
+x3min     = -0.5       # minimum value of X3
+x3max     = 0.5        # maximum value of X3
+ix3_bc    = periodic   # inner-X3 boundary flag
+ox3_bc    = periodic   # outer-X3 boundary flag
+
+<meshblock>
+nx1       = 8          # Number of zones in X1-direction
+nx2       = 8          # Number of zones in X2-direction
+nx3       = 8          # Number of zones in X3-direction
+
+<mesh_refinement>
+refinement          = none     # none, static or adaptive
+num_levels          = 3        # used with adaptive
+ncycle_check        = 1
+refinement_interval = 1
+max_nmb_per_rank    = 1024
+
+<refined_region1>
+level = 1
+x1min = -0.2
+x1max = 0.2
+x2min = -0.2
+x2max = 0.2
+x3min = -0.2
+x3max = 0.2
+
+<refined_region2>
+level = 2
+x1min = -0.05
+x1max = 0.05
+x2min = -0.05
+x2max = 0.05
+x3min = -0.05
+x3max = 0.05
+
+<amr_criterion1>
+method    = slope
+variable  = mhd_w_d
+value_max = 0.1
+value_min = 0.02
+
+<time>
+evolution  = dynamic    # dynamic/kinematic/static
+integrator = rk2        # time integration algorithm
+cfl_number = 0.3        # The Courant, Friedrichs, & Lewy (CFL) Number
+nlim       = 20         # cycle limit
+tlim       = 10.0       # time limit
+ndiag      = 1000       # cycles between diagostic output
+
+<mhd>
+eos         = ideal     # EOS type
+reconstruct = plm       # spatial reconstruction method
+rsolver     = hlle      # Riemann-solver to be used
+gamma       = 1.6666666666666667  # gamma = C_p/C_v
+
+<problem>
+pgen_name = implode     # problem generator name
+radial_jump_radius = 0.15  # spherical jump instead of the diagonal interface
+d_in  = 0.5             # density for r < radial_jump_radius
+p_in  = 10.0            # pressure for r < radial_jump_radius
+d_out = 1.0             # density outside
+p_out = 0.1             # pressure outside
+b0_x1 = 0.0             # uniform magnetic field (b0_x1, b0_x2, b0_x3)
+b0_x2 = 0.0
+b0_x3 = 0.5
+
+<output1>
+file_type = rst         # restart dumps hold u0 and face-centered B in double precision
+dcycle    = 100000      # only the initial and final dumps
