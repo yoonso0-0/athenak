@@ -234,6 +234,18 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   user_srcs = true;
   user_srcs_func = ApplyGravity;
+
+  // At an origin symmetry plane, the initial coordinate normal to the face is odd.
+  // Register this on restart too, before the hydro ghost zones are filled.
+  const Real face_position[6] = {box.x1min, box.x1max, box.x2min, box.x2max,
+                                box.x3min, box.x3max};
+  for (int face = inner_x1; face <= outer_x3; ++face) {
+    const int scalar = 1 + face / 2;
+    if (scalar < phydro->nscalars && bc[face] == BoundaryFlag::reflect &&
+        face_position[face] == 0.0) {
+      phydro->pbval_u->hydro_reflect_odd[face] = phydro->nhydro + scalar;
+    }
+  }
   if (restart)
     return;
 

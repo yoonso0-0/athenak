@@ -146,6 +146,9 @@ class MeshBoundaryValues {
   // constant inflow states at each face, initialized in problem generator
   DualArray2D<Real> u_in, b_in, i_in;
 
+  // Optional additional odd hydro variable for each reflecting face.
+  Kokkos::Array<int, 6> hydro_reflect_odd{{-1, -1, -1, -1, -1, -1}};
+
 #if MPI_PARALLEL_ENABLED
   // unique MPI communicators for each case (variables/fluxes)
   MPI_Comm comm_vars, comm_flux;
@@ -183,10 +186,10 @@ class MeshBoundaryValues {
   TaskStatus ClearFluxSend();
 
   // BCs associated with various physics modules
-  static void HydroBCs(MeshBlockPack *pp, DualArray2D<Real> uin, DvceArray5D<Real> u0);
+  void HydroBCs(MeshBlockPack *pp, DualArray2D<Real> uin, DvceArray5D<Real> u0);
   static void BFieldBCs(MeshBlockPack *pp, DualArray2D<Real> bin, DvceFaceFld4D<Real> b0);
-  static void HydroBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> uin,
-                            DvceArray5D<Real> coarse_u0);
+  void HydroBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> uin,
+                      DvceArray5D<Real> coarse_u0);
   static void BFieldBCsCoarse(MeshBlockPack *pp, DualArray2D<Real> bin,
                               DvceFaceFld4D<Real> coarse_b0);
   static void RadiationBCs(MeshBlockPack *pp,DualArray2D<Real> iin,DvceArray5D<Real> i0);
