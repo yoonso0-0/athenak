@@ -88,9 +88,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto &eos = peos->eos_data;
   auto &use_fofc_ = use_fofc;
   auto &fofc_ = fofc;
-  auto &use_excise = pmy_pack->pcoord->coord_data.bh_excise;
+  const bool use_excise = is_gr && coord.bh_excise;
   auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
   auto &w0_ = w0;
+  const bool correct_scalars = nscalars > 0;
 
   // Index bounds
   int il = is-1, iu = ie+1, jl = js, ju = je, kl = ks, ku = ke;
@@ -106,10 +107,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
     if (use_fofc_) { fofc_flag = fofc_(m,k,j,i); }
 
     // Check for GR + excision
-    bool fofc_excision = false;
-    if (is_gr) {
-      if (use_excise) { fofc_excision = excision_flux_(m,k,j,i); }
-    }
+    const bool fofc_excision = use_excise && excision_flux_(m,k,j,i);
 
     // Apply FOFC
     if (fofc_flag || fofc_excision) {
@@ -360,10 +358,43 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
       }
 
-      // reset FOFC flag (do not reset excision flag)
-      if (use_fofc_ && fofc_flag) { fofc_(m,k,j,i) = false; }
+      // Keep the correction flags until the scalar fluxes have been updated.
+      if (fofc_flag && !correct_scalars) { fofc_(m,k,j,i) = false; }
     }
   });
+
+  if (correct_scalars) {
+    // Each active face is visited once. Use the corrected mass flux and the
+    // first-order upwind scalar on faces touched by either adjacent flagged cell.
+    const int first_scalar = nhydro;
+    const int nvar = nhydro + nscalars;
+    const int ndim = three_d ? 3 : (multi_d ? 2 : 1);
+    const DvceArray5D<Real> fluxes[] = {flx1, flx2, flx3};
+    for (int axis = 0; axis < ndim; ++axis) {
+      const int di = (axis == 0), dj = (axis == 1), dk = (axis == 2);
+      const auto flx = fluxes[axis];
+      par_for("FOFC-scalar-flux", DevExeSpace(), 0, nmb-1,
+              ks, ke+dk, js, je+dj, is, ie+di,
+      KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+        const int kl = k-dk, jl = j-dj, il = i-di;
+        const bool floor_correction = use_fofc_ &&
+            (fofc_(m,kl,jl,il) || fofc_(m,k,j,i));
+        const bool excision_correction = use_excise &&
+            (excision_flux_(m,kl,jl,il) || excision_flux_(m,k,j,i));
+        if (floor_correction || excision_correction) {
+          const Real mass_flux = flx(m,IDN,k,j,i);
+          const bool from_left = (mass_flux >= 0.0);
+          const int ku = from_left ? kl : k;
+          const int ju = from_left ? jl : j;
+          const int iu = from_left ? il : i;
+          for (int n = first_scalar; n < nvar; ++n) {
+            flx(m,n,k,j,i) = mass_flux * w0_(m,n,ku,ju,iu);
+          }
+        }
+      });
+    }
+    if (use_fofc) { Kokkos::deep_copy(fofc, false); }
+  }
 
   return;
 }
