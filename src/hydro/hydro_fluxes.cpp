@@ -18,6 +18,7 @@
 #include "mesh/mesh.hpp"
 #include "coordinates/coordinates.hpp"
 #include "hydro.hpp"
+#include "hydrostatic.hpp"
 #include "eos/eos.hpp"
 #include "reconstruct/recon.hpp"
 #include "hydro/rsolvers/advect_hyd.hpp"
@@ -45,7 +46,28 @@ void SolveFace(const EOS_Data &eos, const RegionIndcs &indcs,
                const int is, const int js, const int ks,
                const DvceArray5D<Real> &wl,
                const DvceArray5D<Real> &wr,
-               const DvceArray5D<Real> &flx) {
+               const DvceArray5D<Real> &flx,
+               const DvceArray4D<HydrostaticState> &reference) {
+  constexpr bool newtonian_euler =
+      rsolver_method_ == Hydro_RSolver::llf || rsolver_method_ == Hydro_RSolver::hlle ||
+      rsolver_method_ == Hydro_RSolver::hllc || rsolver_method_ == Hydro_RSolver::roe;
+  Real reference_pressure = 0.0;
+  if constexpr (newtonian_euler) {
+    if (reference.data() != nullptr) {
+      const auto &ref = reference(m, k, j, i);
+      const auto left = RestoreHydrostaticState(wl, eos, ref, ivx, m, k, j, i);
+      const auto right = RestoreHydrostaticState(wr, eos, ref, ivx, m, k, j, i);
+      if (AtHydrostaticState(left, ref) && AtHydrostaticState(right, ref)) {
+        for (int n = IDN; n <= IEN; ++n) flx(m, n, k, j, i) = 0.0;
+        return;
+      }
+      wl(m, IDN, k, j, i) = left.d;
+      wl(m, IEN, k, j, i) = left.e;
+      wr(m, IDN, k, j, i) = right.d;
+      wr(m, IEN, k, j, i) = right.e;
+      reference_pressure = eos.IdealGasPressure(ref.internal_energy);
+    }
+  }
   if constexpr (rsolver_method_ == Hydro_RSolver::advect) {
     Advect<ivx>(eos, m, k, j, i, is, js, ks, wl, wr, flx);
   } else if constexpr (rsolver_method_ == Hydro_RSolver::llf) {
@@ -66,6 +88,9 @@ void SolveFace(const EOS_Data &eos, const RegionIndcs &indcs,
     LLF_GR<ivx>(eos, indcs, size, coord, m, k, j, i, is, js, ks, wl, wr, flx);
   } else if constexpr (rsolver_method_ == Hydro_RSolver::hlle_gr) {
     HLLE_GR<ivx>(eos, indcs, size, coord, m, k, j, i, is, js, ks, wl, wr, flx);
+  }
+  if constexpr (newtonian_euler) {
+    if (reference.data() != nullptr) flx(m, ivx, k, j, i) -= reference_pressure;
   }
 }
 
@@ -106,14 +131,36 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
   auto &w0_ = w0;
   auto wl_ = wl3d;
   auto wr_ = wr3d;
+  const auto reference = hydrostatic.cell;
+  const bool well_balanced = reference.data() != nullptr;
+  auto recon_input = w0_;
+  // Density and energy floors do not apply to log deviations; they are applied
+  // to the restored face states instead.
+  const bool recon_floors = !well_balanced;
+  if (well_balanced) {
+    const auto deviations = hydrostatic.deviations;
+    par_for("hydrostatic_deviations", DevExeSpace(), 0, nmb1, 0, nvars-1,
+        0, w0_.extent_int(2)-1, 0, w0_.extent_int(3)-1, 0, w0_.extent_int(4)-1,
+        KOKKOS_LAMBDA(int m, int n, int k, int j, int i) {
+          const auto &ref = reference(m, k, j, i).state;
+          Real value = w0_(m, n, k, j, i);
+          if (n == IDN) value = Kokkos::log(value/ref.density);
+          if (n == IEN) value = Kokkos::log(value/ref.internal_energy);
+          // Velocity has zero background. Tracers are reconstructed as usual,
+          // since their equilibrium flux is zero with the equilibrium mass flux.
+          deviations(m, n, k, j, i) = value;
+        });
+    recon_input = deviations;
+  }
 
   //------------------------------------------------------------------------------------
   // x1 direction
   {
     auto &flx1 = uflx.x1f;
+    const auto face_ref = hydrostatic.face[0];
     // Reconstruction over cells i in [il1-1, iu1], j in [jtl, jtu], k in [ktl, ktu]
     ReconDispatch<IVX>(recon_method_, "hflux_x1_recon", nmb1,
-        ktl, ktu, jtl, jtu, il1-1, iu1, eos_, true, nvars, w0_, wl_, wr_);
+        ktl, ktu, jtl, jtu, il1-1, iu1, eos_, recon_floors, nvars, recon_input, wl_, wr_);
 
     // Riemann solve over faces i in [il1, iu1]
     par_for("hflux_x1_rsolve", DevExeSpace(),
@@ -128,7 +175,7 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         auto flx = flx1;
         const int is_ = is, js_ = js, ks_ = ks;
         SolveFace<rsolver_method_, IVX>(eos, indcs, size, coord,
-                                        m, k, j, i, is_, js_, ks_, wl, wr, flx);
+                                       m, k, j, i, is_, js_, ks_, wl, wr, flx, face_ref);
       });
 
     // Scalar fluxes (upwind from sign of mass flux)
@@ -151,9 +198,10 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
   // x2 direction
   if (pmy_pack->pmesh->multi_d) {
     auto &flx2 = uflx.x2f;
+    const auto face_ref = hydrostatic.face[1];
     // Reconstruction over cells j in [jl2-1, ju2], i in [itl, itu], k in [ktl, ktu]
     ReconDispatch<IVY>(recon_method_, "hflux_x2_recon", nmb1,
-        ktl, ktu, jl2-1, ju2, itl, itu, eos_, true, nvars, w0_, wl_, wr_);
+        ktl, ktu, jl2-1, ju2, itl, itu, eos_, recon_floors, nvars, recon_input, wl_, wr_);
 
     // Riemann solve over faces j in [jl2, ju2]
     par_for("hflux_x2_rsolve", DevExeSpace(),
@@ -168,7 +216,7 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         auto flx = flx2;
         const int is_ = is, js_ = js, ks_ = ks;
         SolveFace<rsolver_method_, IVY>(eos, indcs, size, coord,
-                                        m, k, j, i, is_, js_, ks_, wl, wr, flx);
+                                       m, k, j, i, is_, js_, ks_, wl, wr, flx, face_ref);
       });
 
     if (nvars > nhyd_) {
@@ -190,9 +238,10 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
   // x3 direction
   if (pmy_pack->pmesh->three_d) {
     auto &flx3 = uflx.x3f;
+    const auto face_ref = hydrostatic.face[2];
     // Reconstruction over cells k in [kl3-1, ku3], j in [jtl, jtu], i in [itl, itu]
     ReconDispatch<IVZ>(recon_method_, "hflux_x3_recon", nmb1,
-        kl3-1, ku3, jtl, jtu, itl, itu, eos_, true, nvars, w0_, wl_, wr_);
+        kl3-1, ku3, jtl, jtu, itl, itu, eos_, recon_floors, nvars, recon_input, wl_, wr_);
 
     // Riemann solve over faces k in [kl3, ku3]
     par_for("hflux_x3_rsolve", DevExeSpace(),
@@ -207,7 +256,7 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
         auto flx = flx3;
         const int is_ = is, js_ = js, ks_ = ks;
         SolveFace<rsolver_method_, IVZ>(eos, indcs, size, coord,
-                                        m, k, j, i, is_, js_, ks_, wl, wr, flx);
+                                       m, k, j, i, is_, js_, ks_, wl, wr, flx, face_ref);
       });
 
     if (nvars > nhyd_) {

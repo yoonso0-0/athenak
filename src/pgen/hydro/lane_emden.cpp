@@ -17,13 +17,14 @@
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/eos.hpp"
+#include "eos/ideal_c2p_hyd.hpp"
 #include "hydro/hydro.hpp"
 #include "mesh/mesh.hpp"
 #include "parameter_input.hpp"
 #include "pgen/pgen.hpp"
 #include "srcterms/srcterms.hpp"
 
-namespace {
+namespace lane_emden {
 
 struct StarParameters {
   Real radius;
@@ -32,6 +33,10 @@ struct StarParameters {
 };
 
 StarParameters star;
+
+struct AtmosphereParameters {
+  Real rho_c, p_c, theta_match, p_match, temperature_fraction, inv_gm1;
+};
 
 // Companion of mass M' at d(t) = a (cos(omega t), sin(omega t), 0). The star stays at
 // the origin, so working in its (accelerating) frame removes the companion's pull there:
@@ -94,6 +99,153 @@ Real AccelerationOverRadius(Real r, const StarParameters &s) {
          (SQR(xi) * xi);
 }
 
+KOKKOS_INLINE_FUNCTION
+hydro::HydrostaticState EquilibriumState(Real r, const StarParameters &s,
+                                        const AtmosphereParameters &a) {
+  const Real depth = PotentialDepth(r, s.radius);
+  if (depth > a.theta_match) {
+    return {a.rho_c * depth, a.p_c * SQR(depth) * a.inv_gm1,
+            -s.gm_over_radius * depth};
+  }
+  // Isothermal atmosphere. Pressure is continuous at the switch.
+  const Real pressure = a.p_match * Kokkos::exp((depth - a.theta_match) /
+                                              a.temperature_fraction);
+  return {pressure / (a.temperature_fraction * s.gm_over_radius),
+          pressure * a.inv_gm1, -s.gm_over_radius * depth};
+}
+
+// Match the thermodynamic part of AthenaK's reflect, outflow and diode ghost fills.
+KOKKOS_INLINE_FUNCTION
+int EquilibriumIndex(int i, int nx, BoundaryFlag inner, BoundaryFlag outer) {
+  if (i < 0) return (inner == BoundaryFlag::reflect) ? -i-1 : 0;
+  if (i >= nx) return (outer == BoundaryFlag::reflect) ? 2*nx-i-1 : nx-1;
+  return i;
+}
+
+void InitializeHydrostaticReference(Mesh *pm, const AtmosphereParameters &a) {
+  auto *pack = pm->pmb_pack;
+  auto *hyd = pack->phydro;
+  const auto indcs = pm->mb_indcs;
+  const auto mesh = pm->mesh_indcs;
+  const auto box = pm->mesh_size;
+  const auto s = star;
+  const auto eos = hyd->peos->eos_data;
+  const int nmb = pack->nmb_thispack;
+  const int n1 = indcs.nx1 + 2*indcs.ng;
+  const int n2 = indcs.nx2 + 2*indcs.ng;
+  const int n3 = indcs.nx3 + 2*indcs.ng;
+  const Kokkos::Array<BoundaryFlag, 6> bc = {pm->mesh_bcs[0], pm->mesh_bcs[1],
+                                           pm->mesh_bcs[2], pm->mesh_bcs[3],
+                                           pm->mesh_bcs[4], pm->mesh_bcs[5]};
+  // Use global grid indices so both copies of a MeshBlock interface (and its
+  // ghost cells) sample the same coordinates, including across MPI ranks.
+  DualArray1D<LogicalLocation> location("lane_emden_blocks", nmb);
+  for (int m = 0; m < nmb; ++m) {
+    location.h_view(m) = pm->lloc_eachmb[pack->pmb->mb_gid.h_view(m)];
+  }
+  location.modify<HostMemSpace>();
+  location.sync<DevExeSpace>();
+
+  auto &reference = hyd->hydrostatic;
+  reference.cell =
+      DvceArray4D<hydro::HydrostaticCell>("hydrostatic_cells", nmb, n3, n2, n1);
+  reference.deviations = DvceArray5D<Real>("hydrostatic_deviations", nmb,
+                                           hyd->nhydro + hyd->nscalars, n3, n2, n1);
+  const auto cell = reference.cell;
+  DvceArray1D<int> invalid("lane_emden_invalid_equilibrium", 1);
+  Kokkos::deep_copy(invalid, 0);
+  const Real quadrature_offset = 0.5 / std::sqrt(3.0);
+  par_for("lane_emden_cell_reference", DevExeSpace(), 0, nmb-1, 0,n3-1, 0,n2-1, 0,n1-1,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    const auto loc = location.d_view(m);
+    const int ig = loc.lx1*indcs.nx1 + i-indcs.is;
+    const int jg = loc.lx2*indcs.nx2 + j-indcs.js;
+    const int kg = loc.lx3*indcs.nx3 + k-indcs.ks;
+    const int ic = EquilibriumIndex(ig, mesh.nx1, bc[0], bc[1]);
+    const int jc = EquilibriumIndex(jg, mesh.nx2, bc[2], bc[3]);
+    const int kc = EquilibriumIndex(kg, mesh.nx3, bc[4], bc[5]);
+    const Real xc = CellCenterX(ic, mesh.nx1, box.x1min, box.x1max);
+    const Real yc = CellCenterX(jc, mesh.nx2, box.x2min, box.x2max);
+    const Real zc = CellCenterX(kc, mesh.nx3, box.x3min, box.x3max);
+    // Tensor-product two-point Gauss quadrature for finite-volume cell averages.
+    Real rho = 0.0, energy = 0.0;
+    for (int c = 0; c < 8; ++c) {
+      const Real x = xc + ((c & 1) ? quadrature_offset : -quadrature_offset)*box.dx1;
+      const Real y = yc + ((c & 2) ? quadrature_offset : -quadrature_offset)*box.dx2;
+      const Real z = zc + ((c & 4) ? quadrature_offset : -quadrature_offset)*box.dx3;
+      const auto q = EquilibriumState(Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z)), s, a);
+      rho += q.density;
+      energy += q.internal_energy;
+    }
+    rho *= 0.125;
+    energy *= 0.125;
+    const Real x = CellCenterX(ig, mesh.nx1, box.x1min, box.x1max);
+    const Real y = CellCenterX(jg, mesh.nx2, box.x2min, box.x2max);
+    const Real z = CellCenterX(kg, mesh.nx3, box.x3min, box.x3max);
+    const Real r = Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z));
+    const Real g_over_r = AccelerationOverRadius(r, s);
+    auto &ref = cell(m, k, j, i);
+    ref.state = {rho, energy, -s.gm_over_radius * PotentialDepth(r, s.radius)};
+    ref.acceleration[0] = g_over_r * x;
+    ref.acceleration[1] = g_over_r * y;
+    ref.acceleration[2] = g_over_r * z;
+    // Reject a reference that the cell EOS floors would immediately change.
+    HydCons1D u{rho, 0.0, 0.0, 0.0, energy};
+    HydPrim1D w;
+    bool dfloor = false, efloor = false, tfloor = false;
+    SingleC2P_IdealHyd(u, eos, w, dfloor, efloor, tfloor);
+    if (dfloor || efloor || tfloor || !(rho > 0.0 && energy > 0.0) ||
+        !Kokkos::isfinite(rho) || !Kokkos::isfinite(energy)) {
+      Kokkos::atomic_exchange(&invalid(0), 1);
+    }
+  });
+  for (int axis = 0; axis < 3; ++axis) {
+    const int di = (axis == 0), dj = (axis == 1), dk = (axis == 2);
+    reference.face[axis] = DvceArray4D<hydro::HydrostaticState>(
+        "hydrostatic_faces", nmb, n3+dk, n2+dj, n1+di);
+    const auto face = reference.face[axis];
+    // As in the unsplit hydro flux, use one midpoint sample per face.
+    par_for("lane_emden_face_reference", DevExeSpace(), 0, nmb-1,
+            dk,n3-1, dj,n2-1, di,n1-1,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      const auto loc = location.d_view(m);
+      const int ig = loc.lx1*indcs.nx1 + i-indcs.is;
+      const int jg = loc.lx2*indcs.nx2 + j-indcs.js;
+      const int kg = loc.lx3*indcs.nx3 + k-indcs.ks;
+      const Real x = di ? LeftEdgeX(ig, mesh.nx1, box.x1min, box.x1max)
+                        : CellCenterX(ig, mesh.nx1, box.x1min, box.x1max);
+      const Real y = dj ? LeftEdgeX(jg, mesh.nx2, box.x2min, box.x2max)
+                        : CellCenterX(jg, mesh.nx2, box.x2min, box.x2max);
+      const Real z = dk ? LeftEdgeX(kg, mesh.nx3, box.x3min, box.x3max)
+                        : CellCenterX(kg, mesh.nx3, box.x3min, box.x3max);
+      auto q = EquilibriumState(Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z)), s, a);
+      // The spherical density jump can cut between the cell quadrature points
+      // and a face center. Limit an unresolved face-to-cell contrast so that
+      // advection from the tenuous cell is not weighted by the stellar density.
+      // Both reconstructed states and the subtracted flux use this face state.
+      const auto &left = cell(m, k-dk, j-dj, i-di).state;
+      const auto &right = cell(m, k, j, i).state;
+      q.density = fmin(q.density, 2.0*fmin(left.density, right.density));
+      q.internal_energy =
+          fmin(q.internal_energy, 2.0*fmin(left.internal_energy, right.internal_energy));
+      // Use the same floors in the reference face flux and the Riemann states.
+      q.density = fmax(q.density, eos.dfloor);
+      q.internal_energy = fmax(q.internal_energy, eos.pfloor/(eos.gamma - 1.0));
+      face(m, k, j, i) = q;
+    });
+  }
+  const auto host_invalid = Kokkos::create_mirror_view_and_copy(HostMemSpace(), invalid);
+  int bad_equilibrium = host_invalid(0);
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &bad_equilibrium, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  if (bad_equilibrium) {
+    std::cerr << "lane_emden well balancing requires finite positive reference values "
+                 "above the EOS floors. Adjust the atmosphere or lower the floors.\n";
+    std::exit(EXIT_FAILURE);
+  }
+}
+
 void ApplyGravity(Mesh *pm, const Real bdt) {
   auto *pmbp = pm->pmb_pack;
   const auto indcs = pm->mb_indcs;
@@ -102,6 +254,8 @@ void ApplyGravity(Mesh *pm, const Real bdt) {
   const auto w0 = pmbp->phydro->w0;
   const auto s = star;
   const auto c = companion;
+  const bool well_balanced = pmbp->phydro->hydrostatic.cell.data() != nullptr;
+  if (well_balanced && c.gm <= 0.0) return;
   Real dx = 0.0, dy = 0.0, gm_over_a3 = 0.0;
   if (c.gm > 0.0) {
     const Real phase = c.omega * StageTime(pm);
@@ -119,8 +273,8 @@ void ApplyGravity(Mesh *pm, const Real bdt) {
         const Real y = CellCenterX(j - indcs.js, indcs.nx2, mb.x2min, mb.x2max);
         const Real z = CellCenterX(k - indcs.ks, indcs.nx3, mb.x3min, mb.x3max);
         const Real r = Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z));
-
-        const Real g_over_r = AccelerationOverRadius(r, s);
+        // Well-balanced hydro has already applied the fixed stellar field.
+        const Real g_over_r = well_balanced ? 0.0 : AccelerationOverRadius(r, s);
         Real gx = g_over_r * x, gy = g_over_r * y, gz = g_over_r * z;
         if (c.gm > 0.0) {
           const Real sx = x - dx, sy = y - dy;
@@ -142,9 +296,16 @@ void ApplyGravity(Mesh *pm, const Real bdt) {
       });
 }
 
-} // namespace
+} // namespace lane_emden
 
 void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
+  using lane_emden::ApplyGravity;
+  using lane_emden::AtmosphereParameters;
+  using lane_emden::AxisCoversStar;
+  using lane_emden::companion;
+  using lane_emden::EquilibriumState;
+  using lane_emden::InitializeHydrostaticReference;
+  using lane_emden::star;
   auto *pmbp = pmy_mesh_->pmb_pack;
   auto *phydro = pmbp->phydro;
   if (phydro == nullptr || pmbp->pmhd != nullptr || !pmy_mesh_->three_d ||
@@ -171,6 +332,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddReal("problem", "atmosphere_pressure_fraction", 1.e-6);
   const Real temperature_fraction =
       pin->GetOrAddReal("problem", "atmosphere_temperature_fraction", 0.5);
+  const bool well_balanced = pin->GetOrAddBoolean("problem", "well_balanced", false);
   // Companion mass in units of the star's, separation in units of R.
   const Real mass_ratio = pin->GetOrAddReal("problem", "companion_mass_ratio", 0.0);
   const Real separation =
@@ -217,8 +379,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const Real gm_companion = mass_ratio * gm_over_radius * radius;
   companion = {gm_companion, separation,
                std::sqrt((gm_over_radius * radius + gm_companion) /
-                         (SQR(separation) * separation)),
-               {0.0, 0.0, 0.0}};
+                         (SQR(separation) * separation))};  // stage offsets zero
   if (mass_ratio > 0.0) {
     const std::string integrator = pin->GetOrAddString("time", "integrator", "rk2");
     if (integrator == "rk2") {
@@ -230,6 +391,33 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       std::cerr << "lane_emden companion supports only rk1, rk2 and rk3.\n";
       std::exit(EXIT_FAILURE);
     }
+  }
+
+  const Real p_c = 0.5 * gm_over_radius * rho_c;
+  const Real inv_gm1 = 1.0/(gamma - 1.0);
+  const AtmosphereParameters atmosphere = {rho_c, p_c, std::sqrt(p_fraction),
+                                            p_c*p_fraction, temperature_fraction,
+                                            inv_gm1};
+  if (well_balanced) {
+    const auto evolution = pin->GetString("time", "evolution");
+    const auto integrator = pin->GetOrAddString("time", "integrator", "rk2");
+    if (pmy_mesh_->multilevel || pmy_mesh_->pzoom != nullptr ||
+        phydro->psbox_u != nullptr || evolution == "kinematic" ||
+        (evolution == "dynamic" &&
+         integrator != "rk1" && integrator != "rk2" && integrator != "rk3")) {
+      std::cerr << "lane_emden well balancing requires a fixed uniform mesh and "
+                   "supports rk1, rk2 and rk3 for time evolution.\n";
+      std::exit(EXIT_FAILURE);
+    }
+    for (int face = inner_x1; face <= outer_x3; ++face) {
+      if (bc[face] != BoundaryFlag::reflect && bc[face] != BoundaryFlag::diode &&
+          bc[face] != BoundaryFlag::outflow) {
+        std::cerr << "lane_emden well balancing supports reflect, diode and "
+                     "outflow physical boundaries.\n";
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    InitializeHydrostaticReference(pmy_mesh_, atmosphere);
   }
 
   user_srcs = true;
@@ -249,14 +437,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   if (restart)
     return;
 
-  const Real p_c = 0.5 * gm_over_radius * rho_c;
-  const Real theta_match = std::sqrt(p_fraction);
-  const Real p_match = p_c * p_fraction;
-  const Real atmosphere_temperature = temperature_fraction * gm_over_radius;
-  const Real inv_gm1 = 1.0 / (gamma - 1.0);
   const auto indcs = pmy_mesh_->mb_indcs;
   const auto size = pmbp->pmb->mb_size;
   const auto u0 = phydro->u0;
+  const auto reference = phydro->hydrostatic.cell;
+  const auto s = star;
   const int nhydro = phydro->nhydro;
   const int nvar = nhydro + phydro->nscalars;
 
@@ -269,24 +454,14 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         const Real y = CellCenterX(j - indcs.js, indcs.nx2, mb.x2min, mb.x2max);
         const Real z = CellCenterX(k - indcs.ks, indcs.nx3, mb.x3min, mb.x3max);
         const Real r = Kokkos::sqrt(SQR(x) + SQR(y) + SQR(z));
-        const Real depth = PotentialDepth(r, radius);
-
-        Real rho, pressure;
-        if (depth > theta_match) {
-          rho = rho_c * depth;
-          pressure = p_c * SQR(depth);
-        } else {
-          // Isothermal hydrostatic atmosphere, P/rho = atmosphere_temperature.
-          // P is continuous at the switch; rho jumps unless the temperatures match.
-          pressure = p_match *
-                     Kokkos::exp((depth - theta_match) / temperature_fraction);
-          rho = pressure / atmosphere_temperature;
-        }
+        const auto equilibrium = well_balanced ? reference(m, k, j, i).state
+                                               : EquilibriumState(r, s, atmosphere);
+        const Real rho = equilibrium.density;
         u0(m, IDN, k, j, i) = rho;
         u0(m, IM1, k, j, i) = 0.0;
         u0(m, IM2, k, j, i) = 0.0;
         u0(m, IM3, k, j, i) = 0.0;
-        u0(m, IEN, k, j, i) = pressure * inv_gm1;
+        u0(m, IEN, k, j, i) = equilibrium.internal_energy;
         // Passive scalars 0-3 tag each cell with its initial r, x, y, z; the rest are 0.
         const Real tag[4] = {r, x, y, z};
         for (int n = nhydro; n < nvar; ++n) {
