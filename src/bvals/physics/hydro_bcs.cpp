@@ -15,8 +15,8 @@
 #include "eos/eos.hpp"
 
 void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Real> u0,
-                    int is, int ie, int js, int je, int ks, int ke, int n1, int n2,
-                    int n3);
+                   int is, int ie, int js, int je, int ks, int ke, int n1, int n2,
+                   int n3, Kokkos::Array<int, 6> reflect_odd);
 
 //----------------------------------------------------------------------------------------
 //! \fn void BoundaryValues::HydroBCs()
@@ -40,7 +40,7 @@ void MeshBoundaryValues::HydroBCs(MeshBlockPack *ppack, DualArray2D<Real> u_in,
   int ks = indcs.ks;
   int ke = indcs.ke;
 
-  BCHelperHydro(ppack, u_in, u0, is, ie, js, je, ks, ke, n1, n2, n3);
+  BCHelperHydro(ppack, u_in, u0, is, ie, js, je, ks, ke, n1, n2, n3, hydro_reflect_odd);
 }
 
 //----------------------------------------------------------------------------------------
@@ -63,11 +63,13 @@ void MeshBoundaryValues::HydroBCsCoarse(MeshBlockPack *ppack, DualArray2D<Real> 
   int cks = indcs.cks;
   int cke = indcs.cke;
 
-  BCHelperHydro(ppack, u_in, coarse_u0, cis, cie, cjs, cje, cks, cke, cn1, cn2, cn3);
+  BCHelperHydro(ppack, u_in, coarse_u0, cis, cie, cjs, cje, cks, cke, cn1, cn2, cn3,
+                hydro_reflect_odd);
 }
 
 void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Real> u0,
-              int is, int ie, int js, int je, int ks, int ke, int n1, int n2, int n3) {
+                   int is, int ie, int js, int je, int ks, int ke, int n1, int n2,
+                   int n3, Kokkos::Array<int, 6> reflect_odd) {
   // loop over all MeshBlocks in this MeshBlockPack
   auto &pm = ppack->pmesh;
   int &ng = ppack->pmesh->mb_indcs.ng;
@@ -85,7 +87,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
       switch (mb_bcs.d_view(m,BoundaryFace::inner_x1)) {
         case BoundaryFlag::reflect:
           for (int i=0; i<ng; ++i) {
-            if (n==(IVX)) {
+            if (n == IVX || n == reflect_odd[inner_x1]) {
               u0(m,n,k,j,is-i-1) = -u0(m,n,k,j,is+i);
             } else {
               u0(m,n,k,j,is-i-1) =  u0(m,n,k,j,is+i);
@@ -124,7 +126,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
       switch (mb_bcs.d_view(m,BoundaryFace::outer_x1)) {
         case BoundaryFlag::reflect:
           for (int i=0; i<ng; ++i) {
-            if (n==(IVX)) {  // reflect 1-velocity
+            if (n == IVX || n == reflect_odd[outer_x1]) {
               u0(m,n,k,j,ie+i+1) = -u0(m,n,k,j,ie-i);
             } else {
               u0(m,n,k,j,ie+i+1) =  u0(m,n,k,j,ie-i);
@@ -171,7 +173,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
       switch (mb_bcs.d_view(m,BoundaryFace::inner_x2)) {
         case BoundaryFlag::reflect:
           for (int j=0; j<ng; ++j) {
-            if (n==(IVY)) {  // reflect 2-velocity
+            if (n == IVY || n == reflect_odd[inner_x2]) {
               u0(m,n,k,js-j-1,i) = -u0(m,n,k,js+j,i);
             } else {
               u0(m,n,k,js-j-1,i) =  u0(m,n,k,js+j,i);
@@ -210,7 +212,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
       switch (mb_bcs.d_view(m,BoundaryFace::outer_x2)) {
         case BoundaryFlag::reflect:
           for (int j=0; j<ng; ++j) {
-            if (n==(IVY)) {  // reflect 2-velocity
+            if (n == IVY || n == reflect_odd[outer_x2]) {
               u0(m,n,k,je+j+1,i) = -u0(m,n,k,je-j,i);
             } else {
               u0(m,n,k,je+j+1,i) =  u0(m,n,k,je-j,i);
@@ -256,7 +258,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
     switch (mb_bcs.d_view(m,BoundaryFace::inner_x3)) {
       case BoundaryFlag::reflect:
         for (int k=0; k<ng; ++k) {
-          if (n==(IVZ)) {  // reflect 3-velocity
+          if (n == IVZ || n == reflect_odd[inner_x3]) {
             u0(m,n,ks-k-1,j,i) = -u0(m,n,ks+k,j,i);
           } else {
             u0(m,n,ks-k-1,j,i) =  u0(m,n,ks+k,j,i);
@@ -295,7 +297,7 @@ void BCHelperHydro(MeshBlockPack *ppack, DualArray2D<Real> u_in, DvceArray5D<Rea
     switch (mb_bcs.d_view(m,BoundaryFace::outer_x3)) {
       case BoundaryFlag::reflect:
         for (int k=0; k<ng; ++k) {
-          if (n==(IVZ)) {  // reflect 3-velocity
+          if (n == IVZ || n == reflect_odd[outer_x3]) {
             u0(m,n,ke+k+1,j,i) = -u0(m,n,ke-k,j,i);
           } else {
             u0(m,n,ke+k+1,j,i) =  u0(m,n,ke-k,j,i);
