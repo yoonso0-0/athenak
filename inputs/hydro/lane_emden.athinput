@@ -1,6 +1,7 @@
 # Upper half (z >= 0) of a Newtonian n=1 Lane-Emden star with fixed analytic gravity,
 # tidally perturbed by an orbiting companion.
-# Build with -DPROBLEM=hydro/lane_emden.
+# Build with -DPROBLEM=hydro/lane_emden. Set companion_mass_ratio = 0 for an isolated test.
+# See inputs/hydro/lane_emden.md for setup, verification, and the discrete equations.
 
 <job>
 basename = lane_emden
@@ -46,6 +47,8 @@ dfloor      = 1.0e-8   # below the atmosphere density for the parameters below
 pfloor      = 1.0e-10  # below the atmosphere pressure for the parameters below
 
 <problem>
+# Deviation well-balancing on a fixed uniform mesh with SSP RK1, RK2 or RK3.
+well_balanced = true
 radius = 1.0
 central_density = 1.0
 gravitational_constant = 1.0

@@ -62,6 +62,24 @@ struct HydroTaskIDs {
 
 namespace hydro {
 
+// Static reference for deviation well-balancing on a uniform Cartesian mesh.
+// The problem generator supplies cell averages and a single state at each face
+// for Newtonian ideal-gas hydro. The evolution uses SSP RK1-3.
+struct HydrostaticState {
+  Real density, internal_energy, potential;
+};
+
+struct HydrostaticCell {
+  HydrostaticState state;
+  Real acceleration[3];
+};
+
+struct HydrostaticReference {
+  DvceArray4D<HydrostaticCell> cell;
+  Kokkos::Array<DvceArray4D<HydrostaticState>, 3> face;
+  DvceArray5D<Real> deviations;
+};
+
 //----------------------------------------------------------------------------------------
 //! \class Hydro
 
@@ -79,6 +97,7 @@ class Hydro {
   int nscalars;           // number of passive scalars
   DvceArray5D<Real> u0;   // conserved variables
   DvceArray5D<Real> w0;   // primitive variables
+  HydrostaticReference hydrostatic;  // empty unless enrolled by the problem generator
 
   DvceArray5D<Real> coarse_u0;  // conserved variables on 2x coarser grid (for SMR/AMR)
   DvceArray5D<Real> coarse_w0;  // primitive variables on 2x coarser grid (for SMR/AMR)
@@ -168,6 +187,8 @@ class Hydro {
 
   // first-order flux correction
   void FOFC(Driver *d, int stage);
+  // Public because nvcc rejects device lambdas in private member functions.
+  void HydrostaticFOFC();
 
  private:
   void AddSelectedDiffusionFluxes(parabolic::DiffusionSelection selection);

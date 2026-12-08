@@ -15,6 +15,7 @@
 #include "eos/eos.hpp"
 #include "hydro/rsolvers/llf_hyd_singlestate.hpp"
 #include "hydro.hpp"
+#include "hydrostatic.hpp"
 
 namespace hydro {
 //----------------------------------------------------------------------------------------
@@ -41,6 +42,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto flx2 = uflx.x2f;
   auto flx3 = uflx.x3f;
   auto &size = pmy_pack->pmb->mb_size;
+  const auto flux = uflx;
+  const auto reference = hydrostatic;
+  const bool well_balanced = reference.cell.data() != nullptr;
+  const auto mesh_size = pmy_pack->pmesh->mesh_size;
 
   if (use_fofc) {
     Real &gam0 = pdriver->gam0[stage-1];
@@ -50,6 +55,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
     int &nhyd_ = nhydro;
     auto &u0_ = u0;
     auto &u1_ = u1;
+    const auto w0_ = w0;
     auto &utest_ = utest;
 
     // Index bounds
@@ -60,6 +66,21 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
     // Estimate updated conserved variables and cell-centered fields
     par_for("FOFC-newu", DevExeSpace(), 0, nmb-1, kl, ku, jl, ju, il, iu,
     KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+      if (well_balanced) {
+        // The ghost cell and its owner must predict the same update so both
+        // blocks choose the same flux on their shared face.
+        for (int n = 0; n < nhyd_; ++n) {
+          Real divf = (flx1(m,n,k,j,i+1) - flx1(m,n,k,j,i))/mesh_size.dx1;
+          divf += (flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i))/mesh_size.dx2;
+          divf += (flx3(m,n,k+1,j,i) - flx3(m,n,k,j,i))/mesh_size.dx3;
+          const Real source = HydrostaticSource(reference, flux, mesh_size, w0_, n,
+                                                m, k, j, i);
+          utest_(m,n,k,j,i) = HydrostaticStage(u1_(m,n,k,j,i), u0_(m,n,k,j,i), gam0,
+                                              beta_dt, divf, source);
+        }
+        return;
+      }
+
       Real dtodx1 = beta_dt/size.d_view(m).dx1;
       Real dtodx2 = beta_dt/size.d_view(m).dx2;
       Real dtodx3 = beta_dt/size.d_view(m).dx3;
@@ -80,6 +101,11 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
     // Test whether conversion to primitives requires floors
     // Note b0 and w0 passed to function, but not used/changed.
     peos->ConsToPrim(utest_, w0, true, il, iu, jl, ju, kl, ku);
+  }
+
+  if (well_balanced) {
+    HydrostaticFOFC();
+    return;
   }
 
   auto &coord = pmy_pack->pcoord->coord_data;
@@ -397,6 +423,48 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   }
 
   return;
+}
+
+// Replace flagged faces with an LLF flux on piecewise-constant deviations, using
+// the same face reference as the main flux. Each face is visited once.
+void Hydro::HydrostaticFOFC() {
+  const auto indcs = pmy_pack->pmesh->mb_indcs;
+  const auto eos = peos->eos_data;
+  const auto flags = fofc;
+  const auto w = hydrostatic.deviations;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int first_scalar = nhydro;
+  const int nvar = nhydro + nscalars;
+  const DvceArray5D<Real> fluxes[] = {uflx.x1f, uflx.x2f, uflx.x3f};
+  for (int axis = 0; axis < 3; ++axis) {
+    const int di = (axis == 0), dj = (axis == 1), dk = (axis == 2);
+    const int normal = IVX + axis;
+    const int tangent1 = IVX + (axis + 1) % 3;
+    const int tangent2 = IVX + (axis + 2) % 3;
+    const auto face_ref = hydrostatic.face[axis];
+    const auto flx = fluxes[axis];
+    par_for("hydrostatic_fofc", DevExeSpace(), 0, nmb1, indcs.ks, indcs.ke+dk,
+            indcs.js, indcs.je+dj, indcs.is, indcs.ie+di,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      const int kl = k-dk, jl = j-dj, il = i-di;
+      if (!(flags(m, kl, jl, il) || flags(m, k, j, i))) return;
+
+      const auto &ref = face_ref(m, k, j, i);
+      const auto left = RestoreHydrostaticState(w, eos, ref, normal, m, kl, jl, il);
+      const auto right = RestoreHydrostaticState(w, eos, ref, normal, m, k, j, i);
+      HydCons1D f;
+      SingleStateLLF_Hyd(left, right, eos, f);
+      flx(m, IDN, k, j, i) = f.d;
+      flx(m, normal, k, j, i) = f.mx - eos.IdealGasPressure(ref.internal_energy);
+      flx(m, tangent1, k, j, i) = f.my;
+      flx(m, tangent2, k, j, i) = f.mz;
+      flx(m, IEN, k, j, i) = f.e;
+      for (int n = first_scalar; n < nvar; ++n) {
+        flx(m, n, k, j, i) = f.d * (f.d >= 0.0 ? w(m,n,kl,jl,il) : w(m,n,k,j,i));
+      }
+    });
+  }
+  Kokkos::deep_copy(fofc, false);
 }
 
 } // namespace hydro

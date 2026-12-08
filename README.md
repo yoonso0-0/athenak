@@ -37,6 +37,9 @@ Other pages give instructions for running the code.
 
 Since AthenaK is very similar to Athena++, the [Athena++ documention](https://github.com/PrincetonUniversity/athena/wiki) may also be helpful.
 
+See the [Lane–Emden guide](inputs/hydro/lane_emden.md) for building and running the
+well-balanced stellar hydrodynamics example.
+
 ## Tutorials ##
 
 A seperate GitHUb repo contains a variety of [Tutorials](https://github.com/IAS-Astrophysics/athenak-gallery) with detailed instructions on how to use AthenaK to solve specific problems.
