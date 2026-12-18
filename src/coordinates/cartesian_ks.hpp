@@ -16,9 +16,10 @@
 //! of this file and dispatch on the chart: if compiled with -DCARTESIAN_HARMONIC=ON
 //! (CARTESIAN_HARMONIC_ENABLED) they return the Kerr metric in Cartesian harmonic
 //! coordinates (see cartesian_harmonic.hpp), and SqrtMinusDetMetric() returns
-//! sqrt(-g), which is exactly 1 for Cartesian Kerr-Schild.
-//! ComputeADMDecomposition() stays Kerr-Schild only; harmonic builds abort at
-//! startup if the ADM module is used.
+//! sqrt(-g), which is exactly 1 for Cartesian Kerr-Schild. With -DHARMONIC_SLICED_KS=ON
+//! instead, the metric uses harmonic time and Kerr-Schild spatial coordinates (see
+//! harmonic_sliced_ks.hpp). Both alternatives to Cartesian Kerr-Schild support the
+//! fixed-background GR hydro and MHD paths.
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -431,6 +432,10 @@ Real Radius(Real x, Real y, Real z, Real a) {
 // included in every build: besides the harmonic metric it holds chart-neutral spheroidal
 // helpers (Dual, SpheroidalUnitvector, ...) that Kerr-Schild users call as well
 #include "coordinates/cartesian_harmonic.hpp"
+#if HARMONIC_SLICED_KS_ENABLED
+// uses namespace cartesian_ks above, so it is included only from here
+#include "coordinates/harmonic_sliced_ks.hpp"
+#endif
 
 //----------------------------------------------------------------------------------------
 //! \fn void ComputeMetricAndInverse
@@ -441,6 +446,8 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
                              Real glower[][4], Real gupper[][4]) {
 #if CARTESIAN_HARMONIC_ENABLED
   cartesian_harmonic::ComputeMetricAndInverse(x, y, z, minkowski, a, glower, gupper);
+#elif HARMONIC_SLICED_KS_ENABLED
+  harmonic_sliced_ks::ComputeMetricAndInverse(x, y, z, minkowski, a, glower, gupper);
 #else
   cartesian_ks::ComputeMetricAndInverse(x, y, z, minkowski, a, glower, gupper);
 #endif
@@ -456,6 +463,9 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
 #if CARTESIAN_HARMONIC_ENABLED
   cartesian_harmonic::ComputeMetricDerivatives(x, y, z, minkowski, a,
                                                dg_dx1, dg_dx2, dg_dx3);
+#elif HARMONIC_SLICED_KS_ENABLED
+  harmonic_sliced_ks::ComputeMetricDerivatives(x, y, z, minkowski, a,
+                                              dg_dx1, dg_dx2, dg_dx3);
 #else
   cartesian_ks::ComputeMetricDerivatives(x, y, z, minkowski, a, dg_dx1, dg_dx2, dg_dx3);
 #endif
@@ -465,8 +475,8 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
 //! \fn Real SqrtMinusDetMetric
 //! \brief sqrt(-det g) from the metric and its inverse. Conserved variables, fluxes,
 //! source terms and face-centered magnetic fields are densitized with this factor. It is
-//! identically 1 for Cartesian Kerr-Schild (and Minkowski), so it is only evaluated for
-//! harmonic coordinates.
+//! identically 1 in both charts with Kerr-Schild spatial coordinates and is evaluated
+//! only for Cartesian harmonic coordinates.
 
 KOKKOS_INLINE_FUNCTION
 Real SqrtMinusDetMetric(const Real glower[][4], const Real gupper[][4]) {
@@ -483,7 +493,8 @@ Real SqrtMinusDetMetric(const Real glower[][4], const Real gupper[][4]) {
 //----------------------------------------------------------------------------------------
 //! \fn Real BoyerLindquistRadius
 //! \brief Boyer-Lindquist radius at Cartesian (x,y,z): equal to the spheroidal radius of
-//! the coordinates for Kerr-Schild, and to the spheroidal radius plus M for harmonic.
+//! the coordinates in both charts with Kerr-Schild spatial coordinates, and to the
+//! spheroidal radius plus M in Cartesian harmonic coordinates.
 
 KOKKOS_INLINE_FUNCTION
 Real BoyerLindquistRadius(Real x, Real y, Real z, bool minkowski, Real a) {

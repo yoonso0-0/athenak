@@ -35,6 +35,21 @@ option(Athena_SINGLE_PRECISION "Compile for single precision" OFF)
 option(Athena_ENABLE_MPI "Compile with MPI parallelism enabled" OFF)
 option(Athena_ENABLE_OPENMP "Compile with OpenMP parallelism enabled" OFF)
 option(CARTESIAN_HARMONIC "Use Cartesian harmonic coordinates instead of Kerr-Schild in GR" OFF)
+option(HARMONIC_SLICED_KS "Use harmonic time with Kerr-Schild spatial coordinates in GR" OFF)
+# Renamed options: abort instead of silently building Kerr-Schild from a stale cache.
+foreach(old_new Athena_HARMONIC_KS:CARTESIAN_HARMONIC
+                Athena_HARMONIC_SLICED_KS:HARMONIC_SLICED_KS)
+  string(REPLACE ":" ";" old_new ${old_new})
+  list(GET old_new 0 old_name)
+  list(GET old_new 1 new_name)
+  if (DEFINED ${old_name})
+    message(FATAL_ERROR "${old_name} was renamed to ${new_name}; "
+                        "reconfigure with -U${old_name}.")
+  endif()
+endforeach()
+if (CARTESIAN_HARMONIC AND HARMONIC_SLICED_KS)
+  message(FATAL_ERROR "Select only one of CARTESIAN_HARMONIC and HARMONIC_SLICED_KS.")
+endif()
 set(PROBLEM built_in_pgens CACHE STRING "Name of problem generator function")
 
 #------ set macros exported to config.hpp ------------------------------------------------
@@ -51,6 +66,11 @@ if (CARTESIAN_HARMONIC)
   set(CARTESIAN_HARMONIC_ENABLED 1)
 else()
   set(CARTESIAN_HARMONIC_ENABLED 0)
+endif()
+if (HARMONIC_SLICED_KS)
+  set(HARMONIC_SLICED_KS_ENABLED 1)
+else()
+  set(HARMONIC_SLICED_KS_ENABLED 0)
 endif()
 
 # set MPI macro (true/false)
