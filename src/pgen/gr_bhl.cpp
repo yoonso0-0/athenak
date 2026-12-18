@@ -37,13 +37,38 @@
 #include "parameter_input.hpp"
 #include "pgen/pgen.hpp"
 
+namespace {
+
+struct VolumeHistoryGroup {
+  const char *tag_prefix;
+  const char *labels[3];
+};
+
+// Group g owns columns 3g..3g+2 of VolumeSum; kVolumeGroups lists the groups in
+// this order.
+enum VolumeGroupIndex {
+  kGroupGr,
+  kGroupNewtonian,
+  kGroupDeltaT,
+  kVolumeGroupCount
+};
+
+constexpr VolumeHistoryGroup kVolumeGroups[] = {
+    {"gr-", {"Gr_x", "Gr_y", "Gr_z"}},
+    {"newtonian-", {"Nw_x", "Nw_y", "Nw_z"}},
+    {"delta_T-", {"dT^t_x", "dT^t_y", "dT^t_z"}},
+};
+static_assert(sizeof(kVolumeGroups) / sizeof(kVolumeGroups[0]) ==
+                  kVolumeGroupCount,
+              "kVolumeGroups must list one entry per VolumeGroupIndex");
+using VolumeSum = array_sum::array_type<Real, 3 * kVolumeGroupCount>;
+
+} // namespace
+
 namespace Kokkos {
-// Nine components keep the volume reducer's CUDA scratch allocation small.
-template <> struct reduction_identity<array_sum::array_type<Real, 9>> {
+template <> struct reduction_identity<VolumeSum> {
   KOKKOS_FORCEINLINE_FUNCTION
-  static array_sum::array_type<Real, 9> sum() {
-    return array_sum::array_type<Real, 9>();
-  }
+  static VolumeSum sum() { return VolumeSum(); }
 };
 } // namespace Kokkos
 
@@ -299,7 +324,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         Fatal("Each volume radius must exceed volume_rmin after the outer "
               "cutoff.");
       }
-      user_hist_tags.push_back("volume" + std::to_string(n));
+      for (const auto &group : kVolumeGroups) {
+        user_hist_tags.push_back(group.tag_prefix + std::to_string(n));
+      }
     }
   }
 
@@ -548,6 +575,27 @@ void BhlBoundary(Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
+// F_i = (1/2) T^{mu nu} d_i g_{mu nu} for one spatial derivative dg = d_i g,
+// with T^{mu nu} = rho h u^mu u^nu + P g^{mu nu} (enthalpy = rho h,
+// pressure = P). The sum runs over mu <= nu: each off-diagonal term occurs
+// twice, canceling the overall factor of 1/2.
+KOKKOS_INLINE_FUNCTION
+Real ContractVolumeSrcTerm(const Real u_upper[4], const Real gupper[][4],
+                           const Real dg[][4], const Real enthalpy,
+                           const Real pressure) {
+  Real source = 0.0;
+  for (int mu = 0; mu < 4; ++mu) {
+    for (int nu = mu; nu < 4; ++nu) {
+      // T^{mu nu}
+      const Real stress = enthalpy * u_upper[mu] * u_upper[nu] +
+                          pressure * gupper[mu][nu];
+      source += (mu == nu ? 0.5 : 1.0) * dg[mu][nu] * stress;
+    }
+  }
+  return source;
+}
+
+//----------------------------------------------------------------------------------------
 // Fluxes through one sphere of constant r_BL: the horizon (flux0),
 // then flux_radii (flux1, ...; default "12, 24").
 //
@@ -644,16 +692,15 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
-// Integrate over the active cells of volume n (tag volume<n>). The volumes are
-// nested: volume_rmin (default horizon) < r_BL < volume_radii[n] (default
-// flux_radii, capped by volume_integral_rmax).
+// Integrate every volume group over active cells with
+// inner_radius < r_BL < outer_radius:
 //   Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on the gas),
 //   Nw_i = int rho x_i/|x|^3 d^3x (Newtonian force on the hole, so
 //     Gr_i ~ -Nw_i in the Newtonian limit),
 //   dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, with the initial
 //     state re-evaluated on the current mesh.
-void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
-  const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
+void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
+                            const Real outer_radius, VolumeSum &sum) {
   const auto indcs = pm->mb_indcs;
   const auto size = pm->pmb_pack->pmb->mb_size;
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
@@ -662,16 +709,6 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
              uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
-  pdata->nhist = 9;
-  const char *labels[] = {"Gr_x", "Gr_y",   "Gr_z",   "Nw_x",  "Nw_y",
-                          "Nw_z", "dT^t_x", "dT^t_y", "dT^t_z"};
-  for (int n = 0; n < pdata->nhist; ++n)
-    pdata->label[n] = labels[n];
-  pdata->symmetry_factor = bhl.symmetry_factor;
-  pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
-
-  using VolumeSum = array_sum::array_type<Real, 9>;
-  VolumeSum sum;
   const int nji = indcs.nx2 * indcs.nx1;
   const int nkji = indcs.nx3 * nji;
   Kokkos::parallel_reduce(
@@ -690,7 +727,7 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         const Real z = CellCenterX(k - indcs.ks, indcs.nx3,
                                    size.d_view(m).x3min, size.d_view(m).x3max);
         const Real r_BL = BoyerLindquistRadius(x, y, z, false, spin);
-        if (r_BL <= rmin || r_BL >= rmax)
+        if (r_BL <= inner_radius || r_BL >= outer_radius)
           return;
 
         Real glower[4][4], gupper[4][4];
@@ -725,42 +762,58 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         FourVelocity(glower, gupper, uu_init, u_upper_init, u_lower_init);
         const Real enthalpy_init = rho_inf + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
-          Real source = 0.0;
-          // Contract the symmetric stress tensor with the metric derivative.
-          // Off-diagonal terms occur twice, canceling the overall factor of
-          // 1/2.
-          for (int mu = 0; mu < 4; ++mu) {
-            for (int nu = mu; nu < 4; ++nu) {
-              const Real stress = enthalpy * u_upper[mu] * u_upper[nu] +
-                                  pressure * gupper[mu][nu];
-              source += (mu == nu ? 0.5 : 1.0) * dg[d][mu][nu] * stress;
-            }
-          }
-          accum.the_array[d] += vol * sqrt_mg * source;
-          accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
-          accum.the_array[6 + d] +=
+          accum.the_array[3 * kGroupGr + d] +=
+              vol * sqrt_mg *
+              ContractVolumeSrcTerm(u_upper, gupper, dg[d], enthalpy, pressure);
+          accum.the_array[3 * kGroupNewtonian + d] +=
+              vol * rho * pos[d] / (rad2 * sqrt(rad2));
+          accum.the_array[3 * kGroupDeltaT + d] +=
               vol * sqrt_mg *
               (enthalpy * u_upper[0] * u_lower[d + 1] -
                enthalpy_init * u_upper_init[0] * u_lower_init[d + 1]);
         }
       },
       sum);
-  // Column n is the (n % 3) component: zero if odd under a mirror plane, else
-  // scaled to the full domain.
-  for (int n = 0; n < pdata->nhist; ++n) {
-    pdata->hdata[n] =
-        (bhl.fold[n % 3] != 0) ? 0.0 : bhl.symmetry_factor * sum.the_array[n];
+}
+
+// One group of volume N (tags gr-N, newtonian-N, delta_T-N). The volumes are
+// nested: volume_rmin (default horizon) < r_BL < volume_radii[N] (default
+// flux_radii, capped by volume_integral_rmax).
+void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
+  const int volume = volume_tag / kVolumeGroupCount;
+  const int group = volume_tag % kVolumeGroupCount;
+  const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[volume];
+
+  // One integral yields every group of a volume. Reuse it while the volume and
+  // cycle match; HistoryOutput loads a volume's tags consecutively, so each
+  // volume is integrated once per output.
+  static VolumeSum sum;
+  static int cached_volume = -1, cached_cycle = -1;
+  if (volume != cached_volume || pm->ncycle != cached_cycle) {
+    IntegrateVolumeHistory(pm, rmin, rmax, sum);
+    cached_volume = volume;
+    cached_cycle = pm->ncycle;
+  }
+
+  pdata->nhist = 3;
+  pdata->symmetry_factor = bhl.symmetry_factor;
+  pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
+  for (int d = 0; d < 3; ++d) {
+    pdata->label[d] = kVolumeGroups[group].labels[d];
+    pdata->hdata[d] = (bhl.fold[d] != 0)
+                          ? 0.0
+                          : bhl.symmetry_factor * sum.the_array[3 * group + d];
   }
 }
 
 //----------------------------------------------------------------------------------------
 // History (user_hist=true, 3D): one file <basename>.user.<tag>.hst per tag,
 // with column labels that fit history.cpp's 10-character header field. The tags
-// are all flux surfaces (SurfaceHistory), then all volumes
+// are all flux surfaces (SurfaceHistory), then each volume's groups
 // (VolumeHistory). Radii in the input and in the headers are r_BL.
 void BhlHistory(HistoryData *pdata, Mesh *pm) {
-  static_assert(NHISTORY_VARIABLES >= 9,
-                "BHL history needs at least nine columns");
+  static_assert(NHISTORY_VARIABLES >= 6,
+                "Too many BHL flux history columns");
   for (int n = 0; n < NHISTORY_VARIABLES; ++n)
     pdata->hdata[n] = 0.0;
   const int nflux = static_cast<int>(pm->pgen->spherical_grids.size());
