@@ -210,6 +210,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
   // Coordinate u^i of the wind, not the primitive uu^i (see InitialVelocity).
   bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  // Also needed on restarts, by the volume history's initial-data subtraction.
   bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
   user_hist_func = BhlHistory;
@@ -649,7 +650,8 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 //   Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on the gas),
 //   Nw_i = int rho x_i/|x|^3 d^3x (Newtonian force on the hole, so
 //     Gr_i ~ -Nw_i in the Newtonian limit),
-//   T^t_i = int sqrt(-g) T^t_i d^3x.
+//   dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, with the initial
+//     state re-evaluated on the current mesh.
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
   const auto indcs = pm->mb_indcs;
@@ -657,9 +659,12 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = pm->pmb_pack->phydro->peos->eos_data.gamma;
   const auto w0 = pm->pmb_pack->phydro->w0;
+  const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
+  const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
+             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
   pdata->nhist = 9;
-  const char *labels[] = {"Gr_x", "Gr_y",  "Gr_z",  "Nw_x", "Nw_y",
-                          "Nw_z", "T^t_x", "T^t_y", "T^t_z"};
+  const char *labels[] = {"Gr_x", "Gr_y",   "Gr_z",   "Nw_x",  "Nw_y",
+                          "Nw_z", "dT^t_x", "dT^t_y", "dT^t_z"};
   for (int n = 0; n < pdata->nhist; ++n)
     pdata->label[n] = labels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
@@ -707,6 +712,18 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
         const Real rad2 = SQR(x) + SQR(y) + SQR(z);
         const Real pos[3] = {x, y, z};
+        // Change in momentum density since the initial data:
+        // T^t_i - T^t_i[initial data], with T^t_i = rho h u^t u_i.
+        //
+        // The initial state is rebuilt with rho_inf and eint_inf in every cell.
+        // The initial data used floor values instead for r_BL < wind_rmin, but
+        // uu^i = 0 there, so u_i = 0 and T^t_i[initial data] = 0 either way.
+        // Excised cells need no treatment: they all lie at r_BL <= horizon.
+        Real uu_init[3], u_upper_init[4], u_lower_init[4];
+        InitialVelocity(glower, gupper, r_BL, wind_rmin, uu_inf, gamma_max,
+                        uu_init);
+        FourVelocity(glower, gupper, uu_init, u_upper_init, u_lower_init);
+        const Real enthalpy_init = rho_inf + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
           Real source = 0.0;
           // Contract the symmetric stress tensor with the metric derivative.
@@ -722,7 +739,9 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
           accum.the_array[d] += vol * sqrt_mg * source;
           accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
           accum.the_array[6 + d] +=
-              vol * sqrt_mg * enthalpy * u_upper[0] * u_lower[d + 1];
+              vol * sqrt_mg *
+              (enthalpy * u_upper[0] * u_lower[d + 1] -
+               enthalpy_init * u_upper_init[0] * u_lower_init[d + 1]);
         }
       },
       sum);
