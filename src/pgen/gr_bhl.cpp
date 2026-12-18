@@ -8,6 +8,10 @@
 //! with the wind blowing toward -x. The coordinates are Cartesian KS,
 //! Cartesian harmonic (-DCARTESIAN_HARMONIC=ON), or harmonic-sliced
 //! Cartesian KS (-DHARMONIC_SLICED_KS=ON).
+//!
+//! Documentation sits next to the code: the initial wind and the meaning of
+//! v_inf at InitialVelocity, boundaries at BhlBoundary, history output at
+//! BhlHistory, and mirror symmetry at BhlParameters.
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +50,7 @@ template <> struct reduction_identity<array_sum::array_type<Real, 9>> {
 namespace {
 
 struct BhlParameters {
-  Real rho_inf, eint_inf, uu_inf;
+  Real rho_inf, eint_inf, uu_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
   // Mirror symmetry: a reflecting face at z = 0 (any spin) or
@@ -123,6 +127,43 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
       four_velocity_lower[i] += glower[i][j] * four_velocity_upper[j];
   }
 }
+
+// Primitive uu^i of the initial wind.
+//
+// For r_BL < wind_rmin, uu^i = 0: gas at rest in the normal frame (u^i != 0),
+// which is a valid state on both sides of the horizon. The initial data also
+// set density and internal energy to their floors there.
+//
+// For r_BL >= wind_rmin, the wind has u^i = (uu_inf, 0, 0), and u^t
+// follows from u^mu u_mu = -1. u^i is uniform in the mesh coordinates.
+// The metric is flat at infinity, so the coordinate speed |dx^i/dt| =
+// |u^i|/u^t tends to v_inf there. At finite r, the coordinate and
+// local-observer speeds differ from v_inf at O(M/r).
+//
+// Returns false, also with uu^i = 0, where the wind u^i cannot be used:
+// g_tt >= 0 (ergoregion: no unique future-directed u^t) or
+// alpha*u^t > gamma_max. Callers keep rho_inf and eint_inf in these cells.
+KOKKOS_INLINE_FUNCTION
+bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
+                     const Real r_BL, const Real wind_inner_radius,
+                     const Real asymptotic_four_velocity_x,
+                     const Real max_lorentz_factor, Real projected_velocity[3]) {
+  projected_velocity[0] = projected_velocity[1] = projected_velocity[2] = 0.0;
+  if (r_BL < wind_inner_radius)
+    return true;
+  const Real ux = asymptotic_four_velocity_x;
+  const Real a = glower[0][0], b = 2.0 * glower[0][1] * ux,
+             c = glower[1][1] * SQR(ux) + 1.0;
+  const Real alpha2 = -1.0 / gupper[0][0];
+  const Real ut =
+      (a < 0.0) ? (b + sqrt(SQR(b) - 4.0 * a * c)) / (-2.0 * a) : 0.0;
+  if (!(a < 0.0 && sqrt(alpha2) * ut <= max_lorentz_factor))
+    return false;
+  projected_velocity[0] = ux;
+  for (int d = 0; d < 3; ++d)
+    projected_velocity[d] += alpha2 * ut * gupper[0][d + 1];
+  return true;
+}
 } // namespace
 
 //----------------------------------------------------------------------------------------
@@ -167,8 +208,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Fatal("Require rho_inf > 0, 0 <= v_inf < 1, and 0 < cs_inf^2 < gamma-1.");
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
-  // Primitive uu^x of the wind, where uu^i = u^i + beta^i u^t.
+  // Coordinate u^i of the wind, not the primitive uu^i (see InitialVelocity).
   bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
   user_hist_func = BhlHistory;
 
@@ -277,19 +319,64 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
              uu_inf = bhl.uu_inf;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
   const auto excision = pmbp->pcoord->excision_floor;
-  par_for(
-      "bhl_initial_state", DevExeSpace(), 0, pmbp->nmb_thispack - 1, ks,
-      indcs.ke, js, indcs.je, is, indcs.ie,
-      KOKKOS_LAMBDA(int m, int k, int j, int i) {
+  const auto size = pmbp->pmb->mb_size;
+  const Real spin = coord.bh_spin;
+  // Uniform wind outside wind_rmin; floor density and internal energy with
+  // uu^i = 0 inside. See InitialVelocity.
+  const Real gamma_max = eos.gamma_max;
+  const Real wind_rmin = bhl.wind_rmin;
+  const Real rho_floor = eos.dfloor, eint_floor = eos.pfloor / gm1;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nkji = nx3 * nx2 * nx1, nji = nx2 * nx1;
+  int nfallback = 0;
+  Kokkos::parallel_reduce(
+      "bhl_initial_state",
+      Kokkos::RangePolicy<>(DevExeSpace(), 0, pmbp->nmb_thispack * nkji),
+      KOKKOS_LAMBDA(const int idx, int &nfb) {
+        const int m = idx / nkji;
+        const int k = (idx - m * nkji) / nji + ks;
+        const int j = ((idx - m * nkji) % nji) / nx1 + js;
+        const int i = idx % nx1 + is;
         const bool excised = excision(m, k, j, i);
         w0(m, IDN, k, j, i) = excised ? coord.dexcise : rho_inf;
         w0(m, IEN, k, j, i) = excised ? coord.pexcise / gm1 : eint_inf;
-        w0(m, IVX, k, j, i) = excised ? 0.0 : uu_inf;
-        w0(m, IVY, k, j, i) = 0.0;
-        w0(m, IVZ, k, j, i) = 0.0;
+        Real uu[3] = {0.0, 0.0, 0.0};
+        if (!excised) {
+          const Real x = CellCenterX(i - is, nx1, size.d_view(m).x1min,
+                                     size.d_view(m).x1max);
+          const Real y = CellCenterX(j - js, nx2, size.d_view(m).x2min,
+                                     size.d_view(m).x2max);
+          const Real z = CellCenterX(k - ks, nx3, size.d_view(m).x3min,
+                                     size.d_view(m).x3max);
+          Real glower[4][4], gupper[4][4];
+          ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
+          const Real r_BL = BoyerLindquistRadius(x, y, z, false, spin);
+          if (r_BL < wind_rmin) {
+            w0(m, IDN, k, j, i) = rho_floor;
+            w0(m, IEN, k, j, i) = eint_floor;
+          }
+          if (!InitialVelocity(glower, gupper, r_BL, wind_rmin, uu_inf,
+                               gamma_max, uu)) {
+            ++nfb;
+          }
+        }
+        w0(m, IVX, k, j, i) = uu[0];
+        w0(m, IVY, k, j, i) = uu[1];
+        w0(m, IVZ, k, j, i) = uu[2];
         for (int n = nhydro; n < nvars; ++n)
           w0(m, n, k, j, i) = 0.0;
-      });
+      },
+      Kokkos::Sum<int>(nfallback));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &nfallback, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  if (global_variable::my_rank == 0) {
+    std::cout << "GR BHL init: " << nfallback
+              << " cells outside wind_rmin cannot assign u^i (g_tt >= 0 or"
+              << " Lorentz factor > gamma_max); they keep rho_inf and start at"
+              << " rest in the normal frame (primitive uu^i = 0, not u^i = 0)"
+              << std::endl;
+  }
   pmbp->phydro->peos->PrimToCons(w0, pmbp->phydro->u0, is, indcs.ie, js,
                                  indcs.je, ks, indcs.ke);
 }
@@ -297,7 +384,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 namespace {
 
 //----------------------------------------------------------------------------------------
-// Ghost cells on the inflow face (outer_x1) hold the uniform wind. Other user
+// Ghost cells on the inflow face (outer_x1) hold the initial wind at the ghost
+// cell centers, with InitialVelocity's wind_rmin and fallback. Other user
 // faces use primitive diode outflow: copy the adjacent active state and clip
 // inflowing normal velocity.
 //
@@ -315,8 +403,9 @@ void BhlBoundary(Mesh *pm) {
   const int nhydro = phydro->nhydro;
   const int nvars = nhydro + phydro->nscalars;
   const Real gamma = phydro->peos->eos_data.gamma;
+  const Real gamma_max = phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             uu_inf = bhl.uu_inf;
+             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
   const int starts[3] = {indcs.is, indcs.js, indcs.ks};
   const int ends[3] = {indcs.ie, indcs.je, indcs.ke};
   const int ncells[3] = {indcs.nx1 + 2 * indcs.ng,
@@ -398,27 +487,8 @@ void BhlBoundary(Mesh *pm) {
           if (dir == 2)
             sk = low ? start : end;
 
-          // Prescribe the wind on the inflow face; copy and clip the other
-          // boundary states.
-          const bool inject = dir == 0 && !low;
-          for (int n = 0; n < nvars; ++n) {
-            Real value = inject ? 0.0 : w0(m, n, sk, sj, si);
-            if (inject) {
-              value = 0.0;
-              if (n == IDN)
-                value = rho_inf;
-              if (n == IEN)
-                value = eint_inf;
-              if (n == IVX)
-                value = uu_inf;
-            } else if (n == IVX + dir) {
-              value = low ? fmin(0.0, value) : fmax(0.0, value);
-            }
-            w0(m, n, k, j, i) = value;
-          }
-
-          // The conserved variables use the metric at the destination ghost
-          // cell.
+          // The upstream wind and the densitized conserved variables use the
+          // metric at the destination ghost cell.
           const Real x =
               CellCenterX(i - indcs.is, indcs.nx1, size.d_view(m).x1min,
                           size.d_view(m).x1max);
@@ -431,6 +501,31 @@ void BhlBoundary(Mesh *pm) {
           Real glower[4][4], gupper[4][4];
           ComputeMetricAndInverse(x, y, z, false, coord.bh_spin, glower,
                                   gupper);
+
+          // Prescribe the initial-data state on the face the wind flows
+          // into; copy and clip the other boundary states.
+          if (dir == 0 && !low) {
+            Real uu[3];
+            InitialVelocity(
+                glower, gupper,
+                BoyerLindquistRadius(x, y, z, false, coord.bh_spin), wind_rmin,
+                uu_inf, gamma_max, uu);
+            w0(m, IDN, k, j, i) = rho_inf;
+            w0(m, IEN, k, j, i) = eint_inf;
+            w0(m, IVX, k, j, i) = uu[0];
+            w0(m, IVY, k, j, i) = uu[1];
+            w0(m, IVZ, k, j, i) = uu[2];
+            for (int n = nhydro; n < nvars; ++n)
+              w0(m, n, k, j, i) = 0.0;
+          } else {
+            for (int n = 0; n < nvars; ++n) {
+              Real value = w0(m, n, sk, sj, si);
+              if (n == IVX + dir)
+                value = low ? fmin(0.0, value) : fmax(0.0, value);
+              w0(m, n, k, j, i) = value;
+            }
+          }
+
           HydPrim1D w;
           w.d = w0(m, IDN, k, j, i);
           w.e = w0(m, IEN, k, j, i);
