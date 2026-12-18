@@ -36,11 +36,11 @@ struct CoordData {
   bool is_minkowski;               // flag to specify Minkowski (flat) space
   Real bh_spin;                    // needed for GR metric
   bool bh_excise;                  // flag to specify excision
-  Real rexcise;                    // excision radius (SKS)
+  Real rexcise;                    // excision radius (Boyer-Lindquist r, any chart)
   Real dexcise;                    // rest-mass density inside excised region
   Real pexcise;                    // pressure inside excised region
   Real texcise;                    // temperature inside excised region (for smooth exc.)
-  Real flux_excise_r;              // reduce to first-order inside this radius
+  Real flux_excise_r;              // reduce to first-order inside this BL radius
   ExcisionScheme excision_scheme;  // excision method
   Real excise_lapse;               // if excision_scheme = lapse, excise under this lapse
   bool smooth_excision = false;    // flag to specify smooth excision (fastflow)

@@ -13,14 +13,16 @@
 #include "coordinates.hpp"
 #include "cell_locations.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/cartesian_ks.hpp"
 #include "z4c/z4c.hpp"
 #include "z4c/fastflow.hpp"
 
-// inlined spherical Kerr-Schild r evaluated at CKS x1, x2, x3
+// Boyer-Lindquist r at mesh position x1, x2, x3 in the selected chart (despite the name,
+// not only for Kerr-Schild: r_BL = R + M in Cartesian harmonic coordinates). rexcise and
+// flux_excise_r are compared against this radius.
 KOKKOS_INLINE_FUNCTION
 Real KSRX(const Real x1, const Real x2, const Real x3, const Real a) {
-  Real rad = sqrt(SQR(x1) + SQR(x2) + SQR(x3));
-  return sqrt((SQR(rad)-SQR(a)+sqrt(SQR(SQR(rad)-SQR(a))+4.0*SQR(a)*SQR(x3)))/2.0);
+  return BoyerLindquistRadius(x1, x2, x3, false, a);
 }
 
 //----------------------------------------------------------------------------------------

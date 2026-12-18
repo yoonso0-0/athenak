@@ -10,6 +10,15 @@
 //! includes inline functions to compute the metric and derivatives of the metric.  Based
 //! on functions in 'gr_user.cpp' file in Athena++, as well as CartesianGR.cpp function
 //! from CJW and SR.
+//!
+//! The Kerr-Schild metric and its derivatives are in namespace cartesian_ks. The
+//! functions that the rest of the code calls with the same names are defined at the end
+//! of this file and dispatch on the chart: if compiled with -DCARTESIAN_HARMONIC=ON
+//! (CARTESIAN_HARMONIC_ENABLED) they return the Kerr metric in Cartesian harmonic
+//! coordinates (see cartesian_harmonic.hpp), and SqrtMinusDetMetric() returns
+//! sqrt(-g), which is exactly 1 for Cartesian Kerr-Schild.
+//! ComputeADMDecomposition() stays Kerr-Schild only; harmonic builds abort at
+//! startup if the ADM module is used.
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -17,6 +26,8 @@
 #include "coordinates/adm.hpp"
 
 // #define SMALL_NUMBER 1.0e-5
+
+namespace cartesian_ks {
 
 //----------------------------------------------------------------------------------------
 //! \fn void ComputeMetricAndInverse
@@ -97,6 +108,8 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
 
   return;
 }
+
+} // namespace cartesian_ks
 
 //----------------------------------------------------------------------------------------
 //! \fn void ComputeADMDecomposition
@@ -268,6 +281,8 @@ void ComputeADMDecomposition(Real x, Real y, Real z, bool minkowski, Real a,
 }
 
 
+namespace cartesian_ks {
+
 //----------------------------------------------------------------------------------------
 //! \fn void ComputeMetricDerivatives
 //! \brief computes derivatives of metric in Cartesian Kerr-Schild coordinates, which are
@@ -378,14 +393,105 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
   return;
 }
 
+} // namespace cartesian_ks
+
+
+//========================================================================================
+// Chart selection. Everything below is in addition to the Cartesian Kerr-Schild code
+// above, which is unchanged apart from namespace cartesian_ks.
+//========================================================================================
+
+namespace cartesian_ks {
+
+//----------------------------------------------------------------------------------------
+//! \fn Real Radius
+//! \brief Spheroidal radius s of the Cartesian triple (x,y,z), the positive
+//! root of
+//!   s^4 - (x^2+y^2+z^2-a^2) s^2 - a^2 z^2 = 0
+//! (a quadratic in s^2). It evaluates, for example,
+//!   * r_BL at Cartesian Kerr-Schild (x,y,z), as in the functions above but
+//!     without their floor at small r,
+//!   * R = r_BL - M at Cartesian harmonic (X,Y,Z) (cartesian_harmonic.hpp,
+//!     which also holds the Dual overload).
+//! With b = x^2+y^2+z^2-a^2, c = a^2 z^2 and d = sqrt(b^2+4c) >= |b|, the root
+//! is s^2 = (b+d)/2, evaluated as 2c/(d-b) when b < 0 to avoid cancellation
+//! inside the ring (|b| >> c, near the equatorial disk); d-b >= 2|b| > 0 there.
+
+KOKKOS_INLINE_FUNCTION
+Real Radius(Real x, Real y, Real z, Real a) {
+  const Real a2 = SQR(a);
+  const Real b = SQR(x) + SQR(y) + SQR(z) - a2;
+  const Real c = a2 * SQR(z);
+  const Real d = sqrt(SQR(b) + 4.0 * c);
+  return sqrt((b >= 0.0) ? 0.5 * (b + d) : 2.0 * c / (d - b));
+}
+
+} // namespace cartesian_ks
+
+// included in every build: besides the harmonic metric it holds chart-neutral spheroidal
+// helpers (Dual, SpheroidalUnitvector, ...) that Kerr-Schild users call as well
+#include "coordinates/cartesian_harmonic.hpp"
+
+//----------------------------------------------------------------------------------------
+//! \fn void ComputeMetricAndInverse
+//! \brief Computes the covariant and contravariant metric in the selected chart.
+
+KOKKOS_INLINE_FUNCTION
+void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
+                             Real glower[][4], Real gupper[][4]) {
+#if CARTESIAN_HARMONIC_ENABLED
+  cartesian_harmonic::ComputeMetricAndInverse(x, y, z, minkowski, a, glower, gupper);
+#else
+  cartesian_ks::ComputeMetricAndInverse(x, y, z, minkowski, a, glower, gupper);
+#endif
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void ComputeMetricDerivatives
+//! \brief Computes spatial derivatives of the covariant metric in the selected chart.
+
+KOKKOS_INLINE_FUNCTION
+void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
+                              Real dg_dx1[][4], Real dg_dx2[][4], Real dg_dx3[][4]) {
+#if CARTESIAN_HARMONIC_ENABLED
+  cartesian_harmonic::ComputeMetricDerivatives(x, y, z, minkowski, a,
+                                               dg_dx1, dg_dx2, dg_dx3);
+#else
+  cartesian_ks::ComputeMetricDerivatives(x, y, z, minkowski, a, dg_dx1, dg_dx2, dg_dx3);
+#endif
+}
 
 //----------------------------------------------------------------------------------------
 //! \fn Real SqrtMinusDetMetric
-//! \brief sqrt(-det g), identically 1 in Cartesian Kerr-Schild and Minkowski.
+//! \brief sqrt(-det g) from the metric and its inverse. Conserved variables, fluxes,
+//! source terms and face-centered magnetic fields are densitized with this factor. It is
+//! identically 1 for Cartesian Kerr-Schild (and Minkowski), so it is only evaluated for
+//! harmonic coordinates.
 
 KOKKOS_INLINE_FUNCTION
-Real SqrtMinusDetMetric(const Real [][4], const Real [][4]) {
+Real SqrtMinusDetMetric(const Real glower[][4], const Real gupper[][4]) {
+#if CARTESIAN_HARMONIC_ENABLED
+  // det g = -alpha^2 det(gamma_ij), alpha^2 = -1/g^00
+  Real det3 = adm::SpatialDet(glower[1][1], glower[1][2], glower[1][3],
+                              glower[2][2], glower[2][3], glower[3][3]);
+  return sqrt(-det3/gupper[0][0]);
+#else
   return 1.0;
+#endif
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn Real BoyerLindquistRadius
+//! \brief Boyer-Lindquist radius at Cartesian (x,y,z): equal to the spheroidal radius of
+//! the coordinates for Kerr-Schild, and to the spheroidal radius plus M for harmonic.
+
+KOKKOS_INLINE_FUNCTION
+Real BoyerLindquistRadius(Real x, Real y, Real z, bool minkowski, Real a) {
+  Real r = cartesian_ks::Radius(x, y, z, a);
+#if CARTESIAN_HARMONIC_ENABLED
+  if (!minkowski) r += 1.0;
+#endif
+  return r;
 }
 
 #endif // COORDINATES_CARTESIAN_KS_HPP_
