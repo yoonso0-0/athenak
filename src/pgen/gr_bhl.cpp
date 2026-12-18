@@ -11,7 +11,9 @@
 //!
 //! Documentation sits next to the code: the initial wind and the meaning of
 //! v_inf at InitialVelocity, boundaries at BhlBoundary, history output at
-//! BhlHistory, and mirror symmetry at BhlParameters.
+//! BhlHistory, and mirror symmetry at BhlParameters. Spatial indices i, j are
+//! mesh components; I, J, K are Cartesian harmonic components (with
+//! HARMONIC_SLICED_KS), as in cartesian_harmonic.hpp.
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +52,10 @@ enum VolumeGroupIndex {
   kGroupGr,
   kGroupNewtonian,
   kGroupDeltaT,
+#if HARMONIC_SLICED_KS_ENABLED
+  kGroupGrHarmonic,
+  kGroupDeltaTHarmonic,
+#endif
   kVolumeGroupCount
 };
 
@@ -57,6 +63,10 @@ constexpr VolumeHistoryGroup kVolumeGroups[] = {
     {"gr-", {"Gr_x", "Gr_y", "Gr_z"}},
     {"newtonian-", {"Nw_x", "Nw_y", "Nw_z"}},
     {"delta_T-", {"dT^t_x", "dT^t_y", "dT^t_z"}},
+#if HARMONIC_SLICED_KS_ENABLED
+    {"gr_harmonic-", {"GrH_X", "GrH_Y", "GrH_Z"}},
+    {"delta_T_harmonic-", {"dT^T_X", "dT^T_Y", "dT^T_Z"}},
+#endif
 };
 static_assert(sizeof(kVolumeGroups) / sizeof(kVolumeGroups[0]) ==
                   kVolumeGroupCount,
@@ -135,25 +145,24 @@ std::vector<Real> ParseRadii(const std::string &name, std::string list) {
 
 // Recover u^mu and u_mu from AthenaK's primitive variable uu^i.
 KOKKOS_INLINE_FUNCTION
-void FourVelocity(const Real glower[][4], const Real gupper[][4],
-                  const Real projected_velocity[3],
-                  Real four_velocity_upper[4],
-                  Real four_velocity_lower[4]) {
+void GetFourVelocity(const Real glower[][4], const Real gupper[][4],
+                     const Real uu_prim[3], Real u_upper[4], Real u_lower[4]) {
   Real q = 0.0;
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j)
-      q += glower[i + 1][j + 1] * projected_velocity[i] * projected_velocity[j];
+      q += glower[i + 1][j + 1] * uu_prim[i] * uu_prim[j];
   }
-  const Real alpha = sqrt(-1.0 / gupper[0][0]);
   const Real lorentz = sqrt(1.0 + q);
-  four_velocity_upper[0] = lorentz / alpha;
+  const Real alpha = sqrt(-1.0 / gupper[0][0]);
+
+  u_upper[0] = lorentz / alpha;
+
   for (int i = 1; i < 4; ++i)
-    four_velocity_upper[i] =
-        projected_velocity[i - 1] - alpha * lorentz * gupper[0][i];
+    u_upper[i] = uu_prim[i - 1] - alpha * lorentz * gupper[0][i];
   for (int i = 0; i < 4; ++i) {
-    four_velocity_lower[i] = 0.0;
+    u_lower[i] = 0.0;
     for (int j = 0; j < 4; ++j)
-      four_velocity_lower[i] += glower[i][j] * four_velocity_upper[j];
+      u_lower[i] += glower[i][j] * u_upper[j];
   }
 }
 
@@ -204,18 +213,20 @@ bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
   u[0] = ux_inf;
   u[2] = uz_inf;
 #endif
+
   // Solve g_tt (u^t)^2 + b u^t + c = 0 with
   //    b = 2 g_ti u^i
   //    c = g_ij u^i u^j + 1
-  const Real b = 2.0 * (glower[0][1] * u[0] + glower[0][2] * u[1] +
-                        glower[0][3] * u[2]),
-             c = glower[1][1] * SQR(u[0]) + glower[2][2] * SQR(u[1]) +
-                 glower[3][3] * SQR(u[2]) +
-                 2.0 *
-                     (glower[1][2] * u[0] * u[1] + glower[1][3] * u[0] * u[2] +
-                      glower[2][3] * u[1] * u[2]) +
-                 1.0;
+  const Real b =
+      2.0 * (glower[0][1] * u[0] + glower[0][2] * u[1] + glower[0][3] * u[2]);
+  const Real c =
+      glower[1][1] * SQR(u[0]) + glower[2][2] * SQR(u[1]) +
+      glower[3][3] * SQR(u[2]) +
+      2.0 * (glower[1][2] * u[0] * u[1] + glower[1][3] * u[0] * u[2] +
+             glower[2][3] * u[1] * u[2]) +
+      1.0;
   const Real alpha2 = -1.0 / gupper[0][0];
+
   // future-directed (positive) root, given g_tt < 0
   const Real ut = (b + sqrt(SQR(b) - 4.0 * g_tt * c)) / (-2.0 * g_tt);
   if (!(sqrt(alpha2) * ut <= max_lorentz_factor))
@@ -587,10 +598,10 @@ void BhlBoundary(Mesh *pm) {
           // into; copy and clip the other boundary states.
           if (low ? inflow_lo : inflow_hi) {
             Real uu[3];
-            InitialVelocity(
-                glower, gupper, x, y, z,
-                BoyerLindquistRadius(x, y, z, false, coord.bh_spin),
-                coord.bh_spin, wind_rmin, ux_inf, uz_inf, gamma_max, uu);
+            InitialVelocity(glower, gupper, x, y, z,
+                            BoyerLindquistRadius(x, y, z, false, coord.bh_spin),
+                            coord.bh_spin, wind_rmin, ux_inf, uz_inf, gamma_max,
+                            uu);
             w0(m, IDN, k, j, i) = rho_inf;
             w0(m, IEN, k, j, i) = eint_inf;
             w0(m, IVX, k, j, i) = uu[0];
@@ -640,8 +651,8 @@ Real ContractVolumeSrcTerm(const Real u_upper[4], const Real gupper[][4],
   for (int mu = 0; mu < 4; ++mu) {
     for (int nu = mu; nu < 4; ++nu) {
       // T^{mu nu}
-      const Real stress = enthalpy * u_upper[mu] * u_upper[nu] +
-                          pressure * gupper[mu][nu];
+      const Real stress =
+          enthalpy * u_upper[mu] * u_upper[nu] + pressure * gupper[mu][nu];
       source += (mu == nu ? 0.5 : 1.0) * dg[mu][nu] * stress;
     }
   }
@@ -649,6 +660,49 @@ Real ContractVolumeSrcTerm(const Real u_upper[4], const Real gupper[][4],
 }
 
 //----------------------------------------------------------------------------------------
+// Surface flux columns: one block of kFluxesPerChart per chart, in the same
+// order.
+constexpr int kFluxesPerChart = 6;
+constexpr const char *kSurfaceLabels[] = {
+    "mdot",  "edot",  "ldot",  "Pdot_x",  "Pdot_y",  "Pdot_z",
+#if HARMONIC_SLICED_KS_ENABLED
+    "mdotH", "edotH", "ldotH", "PdotH_X", "PdotH_Y", "PdotH_Z",
+#endif
+};
+constexpr int kSurfaceColumns =
+    sizeof(kSurfaceLabels) / sizeof(kSurfaceLabels[0]);
+static_assert(kSurfaceColumns % kFluxesPerChart == 0,
+              "kSurfaceLabels must hold whole per-chart blocks");
+
+#if HARMONIC_SLICED_KS_ENABLED
+// Map a KS-spatial position and u^mu to Cartesian harmonic coordinates with
+// X = x - M n(x) (HarmonicPositionFromKS, the position map also used inside
+// SpatialJacobianAtKS). Dual numbers differentiate X in the KS chart, so this
+// applies dX/dx without using the Jacobian dx/dX of SpatialJacobianAtKS. Both
+// charts share T, so u^T is unchanged.
+KOKKOS_INLINE_FUNCTION
+void PushToHarmonicCoords(const Real x_KS[3], const Real r_BL, const Real spin,
+                          const Real u_upper[4], Real x_H[3],
+                          Real u_upper_H[4]) {
+  using cartesian_harmonic::Dual;
+  Dual x_KS_dual[3], r_BL_dual, nhat[3], x_H_dual[3];
+  cartesian_harmonic::MakeDualKSPosition(x_KS[0], x_KS[1], x_KS[2], r_BL, spin,
+                                         x_KS_dual, r_BL_dual);
+  cartesian_harmonic::HarmonicPositionFromKS(x_KS_dual[0], x_KS_dual[1],
+                                             x_KS_dual[2], r_BL_dual, spin,
+                                             kMass, nhat, x_H_dual);
+
+  // u^I = (dX^I/dx^i) u^i
+  u_upper_H[0] = u_upper[0];
+  for (int i_H = 0; i_H < 3; ++i_H) {
+    x_H[i_H] = x_H_dual[i_H].v;
+    u_upper_H[i_H + 1] = 0.0;
+    for (int i = 0; i < 3; ++i)
+      u_upper_H[i_H + 1] += x_H_dual[i_H].d[i] * u_upper[i + 1];
+  }
+}
+#endif
+
 // Fluxes through one sphere of constant r_BL: the horizon (flux0),
 // then flux_radii (flux1, ...; default "12, 24").
 //
@@ -659,6 +713,13 @@ Real ContractVolumeSrcTerm(const Real u_upper[4], const Real gupper[][4],
 //    Pdot_i = int T^r_i dW,
 // with mdot and edot positive for inflow, and ldot and Pdot_i outward.
 //
+// With HARMONIC_SLICED_KS, also
+//   mdotH, edotH, ldotH: the same fluxes recomputed in Cartesian harmonic
+//     coordinates. They should agree with mdot, edot, ldot since both charts
+//     share T and the axial Killing vector.
+//   PdotH_I = int T^r_i Lambda^i_I dW, along the harmonic translations
+//     Lambda^i_I = dx^i/dX^I (SpatialJacobianAtKS).
+//
 // Angular sampling: flux_nlev (default 5); interpolation: flux_ninterp (default
 // 2*nghost).
 void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
@@ -666,11 +727,11 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
   auto &grid = *pm->pgen->spherical_grids[pdata->user_index];
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = phydro->peos->eos_data.gamma;
-  pdata->nhist = 6;
-  const char *labels[] = {"mdot", "edot", "ldot", "Pdot_x", "Pdot_y", "Pdot_z"};
+  pdata->nhist = kSurfaceColumns;
   for (int n = 0; n < pdata->nhist; ++n)
-    pdata->label[n] = labels[n];
+    pdata->label[n] = kSurfaceLabels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
+
   // The flux surface has constant spheroidal radius in the mesh coordinates:
   //  * r_BL with KS spatial coordinates (KS and harmonic-sliced KS)
   //  * R = r_BL - M in Cartesian harmonic coordinates.
@@ -686,6 +747,7 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
   for (int n = 0; n < grid.nangles; ++n) {
     const Real rho = grid.interp_vals.h_view(n, IDN);
     const Real eint = grid.interp_vals.h_view(n, IEN);
+
     // Position of this point on the sphere, in mesh coordinates:
     //   x + i y = (r_spheroidal + i a) exp(i phi) sin(theta),
     //   z = r_spheroidal cos(theta),
@@ -695,13 +757,21 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     const Real theta = grid.polar_pos.h_view(n, 0);
     const Real phi = grid.polar_pos.h_view(n, 1);
     const Real cos_theta = cos(theta);
+
     // Cartesian coordinate values ("mesh coordinates").
     // - Equals x_KS without any flag or using HARMONIC_SLICED_KS
     // - Equals x_H if using CARTESIAN_HARMONIC
-    const Real pos[3] = {(r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta),
-                         (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta),
-                         r_spheroidal * cos_theta};
-    const Real x = pos[0], y = pos[1], z = pos[2];
+    const Real x_cartesian[3] = {
+        (r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta),
+        (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta),
+        r_spheroidal * cos_theta};
+
+    Real glower[4][4], gupper[4][4];
+    ComputeMetricAndInverse(x_cartesian[0], x_cartesian[1], x_cartesian[2],
+                            false, spin, glower, gupper);
+
+    // Interpolate and compute the 4-velocity
+    Real u_upper[4], u_lower[4];
     Real uu[3] = {grid.interp_vals.h_view(n, IVX),
                   grid.interp_vals.h_view(n, IVY),
                   grid.interp_vals.h_view(n, IVZ)};
@@ -709,38 +779,87 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     // the original point by reversing the component normal to each mirror.
     // The wind axis x is never a mirror.
     for (int d = 1; d < 3; ++d) {
-      if (bhl.fold[d] * pos[d] < 0.0)
+      if (bhl.fold[d] * x_cartesian[d] < 0.0)
         uu[d] = -uu[d];
     }
-    Real glower[4][4], gupper[4][4];
-    ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
-    Real u_upper[4], u_lower[4];
-    FourVelocity(glower, gupper, uu, u_upper, u_lower);
-
-    const Real denom = 2.0 * SQR(r_spheroidal) -
-                       (SQR(x) + SQR(y) + SQR(z)) + SQR(spin);
-    // Equals dr_BL/dx_KS without any flag or using HARMONIC_SLICED_KS
-    // Equals dR/dx_H if using CARTESIAN_HARMONIC
-    // Either way ur below is u^{r_BL}, since R and r_BL differ by a constant.
-    const Real dr[3] = {r_spheroidal * x / denom, r_spheroidal * y / denom,
-                        (r_spheroidal + SQR(spin) / r_spheroidal) * z / denom};
-    const Real ur =
-        dr[0] * u_upper[1] + dr[1] * u_upper[2] + dr[2] * u_upper[3];
+    GetFourVelocity(glower, gupper, uu, u_upper, u_lower);
 
     // The grid's solid angle already includes sin(theta).
     const Real dOmega = grid.solid_angles.h_view(n);
     const Real sqrtdet_dOmega = (SQR(r_BL) + SQR(spin * cos_theta)) * dOmega;
+
     const Real enthalpy = rho + gamma * eint;
+    const Real pressure = (gamma - 1.0) * eint;
+
+    // Equals dr_BL/dx_KS without any flag or using HARMONIC_SLICED_KS
+    // Equals dR/dx_H if using CARTESIAN_HARMONIC
+    // Either way ur below is u^{r_BL}, since R and r_BL differ by a constant.
+    Real drsph_dx[3];
+    cartesian_harmonic::SpheroidalRadiusGradient(x_cartesian[0], x_cartesian[1],
+                                                 x_cartesian[2], r_spheroidal,
+                                                 spin, drsph_dx);
+    const Real ur = drsph_dx[0] * u_upper[1] + drsph_dx[1] * u_upper[2] +
+                    drsph_dx[2] * u_upper[3];
+    const Real u_phi =
+        -x_cartesian[1] * u_lower[1] + x_cartesian[0] * u_lower[2];
 
     pdata->hdata[0] -= rho * ur * sqrtdet_dOmega;
     pdata->hdata[1] += enthalpy * ur * u_lower[0] * sqrtdet_dOmega;
-    pdata->hdata[2] +=
-        enthalpy * ur * (-y * u_lower[1] + x * u_lower[2]) * sqrtdet_dOmega;
-    for (int d = 0; d < 3; ++d) {
-      pdata->hdata[3 + d] +=
-          (enthalpy * ur * u_lower[d + 1] + (gamma - 1.0) * eint * dr[d]) *
-          sqrtdet_dOmega;
+    pdata->hdata[2] += enthalpy * ur * u_phi * sqrtdet_dOmega;
+
+    // T^r_i = rho h u^r u_i + P dr/dx^i in the mesh basis.
+    Real momentum_flux[3];
+    for (int i = 0; i < 3; ++i) {
+      momentum_flux[i] =
+          enthalpy * ur * u_lower[i + 1] + pressure * drsph_dx[i];
+      pdata->hdata[3 + i] += momentum_flux[i] * sqrtdet_dOmega;
     }
+#if HARMONIC_SLICED_KS_ENABLED
+    // T^r_I = Lambda^i_I T^r_i. Lambda varies over the sphere, so project the
+    // full flux, including pressure, at each angular sample.
+
+    // jacobian Lambda^i_I = dx_KS^i / dx_H^I
+    Real jacobian[3][3];
+    cartesian_harmonic::SpatialJacobianAtKS(x_cartesian[0], x_cartesian[1],
+                                            x_cartesian[2], r_BL, spin, kMass,
+                                            jacobian);
+    for (int i_H = 0; i_H < 3; ++i_H) {
+      Real momentum_flux_H = 0.0;
+      for (int i = 0; i < 3; ++i)
+        momentum_flux_H += jacobian[i][i_H] * momentum_flux[i];
+      pdata->hdata[kFluxesPerChart + 3 + i_H] +=
+          momentum_flux_H * sqrtdet_dOmega;
+    }
+
+    // Recompute mdot, edot and ldot in Cartesian harmonic coordinates, to check
+    // the coordinate map and both metrics. Each step uses the harmonic version:
+    //  - position x_H and velocity u^I = (dx_H^I/dx_KS^i) u^i,
+    //  - u_I and u_T lowered with the Cartesian harmonic metric,
+    //  - u^r from the gradient of R = r_BL - M.
+    // u^r, u_T and u_phi equal the values above mathematically, so the fluxes
+    // agree to round-off. rho, enthalpy and sqrtdet_dOmega are reused, not
+    // checked.
+    Real x_H[3], u_upper_H[4], glower_H[4][4];
+    PushToHarmonicCoords(x_cartesian, r_BL, spin, u_upper, x_H, u_upper_H);
+    cartesian_harmonic::LowerMetric(x_H[0], x_H[1], x_H[2], false, spin,
+                                    glower_H);
+    Real u_lower_H[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int mu = 0; mu < 4; ++mu) {
+      for (int nu = 0; nu < 4; ++nu)
+        u_lower_H[mu] += glower_H[mu][nu] * u_upper_H[nu];
+    }
+    // dR_dx_H[i_H] = dR/dX^I, gradient of R = r_BL - M at the harmonic position
+    Real dR_dx_H[3];
+    cartesian_harmonic::SpheroidalRadiusGradient(x_H[0], x_H[1], x_H[2],
+                                                 r_BL - kMass, spin, dR_dx_H);
+    const Real ur_H = dR_dx_H[0] * u_upper_H[1] + dR_dx_H[1] * u_upper_H[2] +
+                      dR_dx_H[2] * u_upper_H[3];
+    const Real u_phi_H = -x_H[1] * u_lower_H[1] + x_H[0] * u_lower_H[2];
+    Real *fluxes_H = pdata->hdata + kFluxesPerChart;
+    fluxes_H[0] -= rho * ur_H * sqrtdet_dOmega;
+    fluxes_H[1] += enthalpy * ur_H * u_lower_H[0] * sqrtdet_dOmega;
+    fluxes_H[2] += enthalpy * ur_H * u_phi_H * sqrtdet_dOmega;
+#endif
   }
 }
 
@@ -752,6 +871,10 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 //     Gr_i ~ -Nw_i in the Newtonian limit),
 //   dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, with the initial
 //     state re-evaluated on the current mesh.
+// With HARMONIC_SLICED_KS, also
+//   GrH_I: Gr_i with d_i g replaced by the Lie derivative of the mesh metric
+//     along the harmonic translations xi_I = Lambda^i_I partial_i;
+//   dT^T_I: dT^t_i projected onto xi_I.
 void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
                             const Real outer_radius, VolumeSum &sum) {
   const auto indcs = pm->mb_indcs;
@@ -791,18 +914,40 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
         const Real uu[3] = {w0(m, IVX, k, j, i), w0(m, IVY, k, j, i),
                             w0(m, IVZ, k, j, i)};
         Real u_upper[4], u_lower[4];
-        FourVelocity(glower, gupper, uu, u_upper, u_lower);
+        GetFourVelocity(glower, gupper, uu, u_upper, u_lower);
+
+        const Real vol =
+            size.d_view(m).dx1 * size.d_view(m).dx2 * size.d_view(m).dx3;
+        const Real volume_weight = vol * SqrtMinusDetMetric(glower, gupper);
+
         const Real rho = w0(m, IDN, k, j, i);
         const Real eint = w0(m, IEN, k, j, i);
         const Real enthalpy = rho + gamma * eint;
         const Real pressure = (gamma - 1.0) * eint;
+
+        // Below, p and q are the spatial indices i and j of the formulas, since
+        // i, j, k are the cell indices here.
+
+        // GR analog of the gravitational force: (1/2) T^{mu nu} d_i g_{mu nu}
         Real dg[3][4][4];
+        Real volume_src_term[3];
         ComputeMetricDerivatives(x, y, z, false, spin, dg[0], dg[1], dg[2]);
-        const Real vol =
-            size.d_view(m).dx1 * size.d_view(m).dx2 * size.d_view(m).dx3;
-        const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
-        const Real rad2 = SQR(x) + SQR(y) + SQR(z);
+        for (int p = 0; p < 3; ++p) {
+          volume_src_term[p] =
+              ContractVolumeSrcTerm(u_upper, gupper, dg[p], enthalpy, pressure);
+          accum.the_array[3 * kGroupGr + p] +=
+              volume_weight * volume_src_term[p];
+        }
+
+        // (approximate) Newtonian gravitational force:
+        //    rho x_i/|x|^3 (without sqrt(-g))
         const Real pos[3] = {x, y, z};
+        const Real rad2 = SQR(x) + SQR(y) + SQR(z);
+        for (int p = 0; p < 3; ++p) {
+          accum.the_array[3 * kGroupNewtonian + p] +=
+              vol * rho * pos[p] / (rad2 * sqrt(rad2));
+        }
+
         // Change in momentum density since the initial data:
         // T^t_i - T^t_i[initial data], with T^t_i = rho h u^t u_i.
         //
@@ -810,27 +955,70 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
         // The initial data used floor values instead for r_BL < wind_rmin, but
         // uu^i = 0 there, so u_i = 0 and T^t_i[initial data] = 0 either way.
         // Excised cells need no treatment: they all lie at r_BL <= horizon.
-        Real uu_init[3], u_upper_init[4], u_lower_init[4];
+        Real uu_init[3];
         InitialVelocity(glower, gupper, x, y, z, r_BL, spin, wind_rmin, ux_inf,
                         uz_inf, gamma_max, uu_init);
-        FourVelocity(glower, gupper, uu_init, u_upper_init, u_lower_init);
+
+        Real u_upper_init[4], u_lower_init[4];
+        GetFourVelocity(glower, gupper, uu_init, u_upper_init, u_lower_init);
+
         const Real enthalpy_init = rho_inf + gamma * eint_inf;
-        for (int d = 0; d < 3; ++d) {
-          accum.the_array[3 * kGroupGr + d] +=
-              vol * sqrt_mg *
-              ContractVolumeSrcTerm(u_upper, gupper, dg[d], enthalpy, pressure);
-          accum.the_array[3 * kGroupNewtonian + d] +=
-              vol * rho * pos[d] / (rad2 * sqrt(rad2));
-          accum.the_array[3 * kGroupDeltaT + d] +=
-              vol * sqrt_mg *
-              (enthalpy * u_upper[0] * u_lower[d + 1] -
-               enthalpy_init * u_upper_init[0] * u_lower_init[d + 1]);
+
+        Real delta_momentum[3];
+        for (int p = 0; p < 3; ++p) {
+          delta_momentum[p] =
+              enthalpy * u_upper[0] * u_lower[p + 1] -
+              enthalpy_init * u_upper_init[0] * u_lower_init[p + 1];
+          accum.the_array[3 * kGroupDeltaT + p] +=
+              volume_weight * delta_momentum[p];
         }
+
+#if HARMONIC_SLICED_KS_ENABLED
+        // Convert the source term and the momentum change above to Cartesian
+        // harmonic coordinates X^I, with Lambda^i_I = dx_KS^i/dX^I:
+        //
+        //   T^T_I = Lambda^i_I T^T_i,
+        //
+        //   (1/2) T^{AB} d_I g_{AB}
+        //     = Lambda^i_I (1/2) T^{mu nu} d_i g_{mu nu}
+        //        + T^j_i d_j Lambda^i_I.
+        //
+        // In the code: i = p, j = q, I = i_H,
+        //   Lambda^i_I     = jacobian[p][i_H].v,
+        //   d_j Lambda^i_I = jacobian[p][i_H].d[q].
+        cartesian_harmonic::Dual jacobian[3][3];
+        cartesian_harmonic::SpatialJacobianAtKS(x, y, z, r_BL, spin, kMass,
+                                                jacobian);
+        for (int i_H = 0; i_H < 3; ++i_H) {
+          Real volume_src_term_H = 0.0, delta_momentum_H = 0.0;
+
+          for (int p = 0; p < 3; ++p) {
+            const auto &lambda = jacobian[p][i_H];
+
+            delta_momentum_H += lambda.v * delta_momentum[p];
+            volume_src_term_H += lambda.v * volume_src_term[p];
+
+            for (int q = 0; q < 3; ++q) {
+              // T^q_p
+              const Real Tmunu_mixed =
+                  enthalpy * u_upper[q + 1] * u_lower[p + 1] +
+                  (p == q ? pressure : 0.0);
+              // T^q_p d_q Lambda^p_I
+              volume_src_term_H += Tmunu_mixed * lambda.d[q];
+            }
+          }
+          accum.the_array[3 * kGroupGrHarmonic + i_H] +=
+              volume_weight * volume_src_term_H;
+          accum.the_array[3 * kGroupDeltaTHarmonic + i_H] +=
+              volume_weight * delta_momentum_H;
+        }
+#endif
       },
       sum);
 }
 
-// One group of volume N (tags gr-N, newtonian-N, delta_T-N). The volumes are
+// One group of volume N (tags gr-N, newtonian-N, delta_T-N, and with
+// HARMONIC_SLICED_KS gr_harmonic-N, delta_T_harmonic-N). The volumes are
 // nested: volume_rmin (default horizon) < r_BL < volume_radii[N] (default
 // flux_radii, capped by volume_integral_rmax).
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
@@ -865,8 +1053,13 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
 // with column labels that fit history.cpp's 10-character header field. The tags
 // are all flux surfaces (SurfaceHistory), then each volume's groups
 // (VolumeHistory). Radii in the input and in the headers are r_BL.
+//
+// Lower spatial indices i (Pdot_i, Gr_i, dT^t_i) are mesh-chart components at
+// fixed mesh time, so these columns depend on the chart while mdot, edot and
+// ldot do not. With HARMONIC_SLICED_KS, d_i at fixed T = d_i at fixed t_KS +
+// (d_i t_KS) d_t, e.g. Pdot_i = Pdot_i[KS run] + int (d_i t_KS) T^r_t dW.
 void BhlHistory(HistoryData *pdata, Mesh *pm) {
-  static_assert(NHISTORY_VARIABLES >= 6,
+  static_assert(NHISTORY_VARIABLES >= kSurfaceColumns,
                 "Too many BHL flux history columns");
   for (int n = 0; n < NHISTORY_VARIABLES; ++n)
     pdata->hdata[n] = 0.0;
