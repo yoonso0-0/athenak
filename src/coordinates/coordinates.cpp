@@ -7,6 +7,7 @@
 //! \brief
 #include <float.h> // FLT_MIN
 
+#include <cmath>
 #include <iostream> // cout
 #include <string>
 
@@ -44,25 +45,39 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
 
   // Read properties of metric and excision from input file for GR.
   if (is_general_relativistic || is_dynamical_relativistic) {
+#if CARTESIAN_HARMONIC_ENABLED || HARMONIC_SLICED_KS_ENABLED
 #if CARTESIAN_HARMONIC_ENABLED
+    constexpr char chart[] = "Cartesian harmonic coordinates "
+                             "(CARTESIAN_HARMONIC)";
+#else
+    constexpr char chart[] = "harmonic-sliced Kerr-Schild coordinates "
+                             "(HARMONIC_SLICED_KS)";
+#endif
     // the orthonormal tetrad used by radiation is only implemented for Kerr-Schild
     if (pin->DoesBlockExist("radiation")) {
       std::cout << "### FATAL ERROR in "<< __FILE__ <<" at line " << __LINE__ << std::endl
-                << "Radiation is not supported with Cartesian harmonic coordinates "
-                << "(CARTESIAN_HARMONIC)" << std::endl;
+                << "Radiation is not supported with " << chart << std::endl;
       std::exit(EXIT_FAILURE);
     }
     // no harmonic ADM decomposition: only the fixed-spacetime GR path is supported
     if (is_dynamical_relativistic) {
       std::cout << "### FATAL ERROR in "<< __FILE__ <<" at line " << __LINE__ << std::endl
-                << "<adm>/<z4c> are not supported with Cartesian harmonic coordinates "
-                << "(CARTESIAN_HARMONIC)" << std::endl;
+                << "<adm>/<z4c> are not supported with " << chart << std::endl;
       std::exit(EXIT_FAILURE);
     }
 #endif
     coord_data.is_minkowski = pin->GetOrAddBoolean("coord","minkowski",false);
     if (!(coord_data.is_minkowski)) {
       coord_data.bh_spin = pin->GetReal("coord","a");
+#if HARMONIC_SLICED_KS_ENABLED
+      if (!(std::abs(coord_data.bh_spin) < 1.0)) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl
+                  << "Harmonic-sliced Kerr-Schild coordinates require |a| < 1."
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+#endif
       coord_data.bh_excise = pin->GetOrAddBoolean("coord","excise",true);
     } else {
       coord_data.bh_spin = 0.0;
@@ -79,11 +94,13 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
         coord_data.pexcise = pin->GetReal("coord", "pexcise");
       }
 
-      // Excision radii are Boyer-Lindquist radii; by default excise r <= M in CKS.
-      // Harmonic coordinates only cover r >= M (spheroidal radius R = r - M >= 0) and are
-      // singular at R = 0, so there excise R <= R_H/2, i.e. r <= M + sqrt(M^2-a^2)/2.
+      // By default, both charts with Kerr-Schild spatial coordinates excise
+      // Boyer-Lindquist radii r <= M. Cartesian harmonic coordinates are singular
+      // at R = r - M = 0 and excise r <= M + sqrt(M^2 - a^2)/2.
 #if CARTESIAN_HARMONIC_ENABLED
       Real rexcise_default = 1.0 + 0.5*sqrt(1.0-SQR(coord_data.bh_spin));
+#elif HARMONIC_SLICED_KS_ENABLED
+      Real rexcise_default = harmonic_sliced_ks::kExcisionRadius;
 #else
       Real rexcise_default = 1.0;
 #endif
