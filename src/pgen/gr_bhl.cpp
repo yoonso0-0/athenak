@@ -75,7 +75,8 @@ template <> struct reduction_identity<VolumeSum> {
 namespace {
 
 struct BhlParameters {
-  Real rho_inf, eint_inf, uu_inf, wind_rmin;
+  // ux_inf is the coordinate u^x of the wind.
+  Real rho_inf, eint_inf, ux_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
   // Mirror symmetry: a reflecting face at z = 0 (any spin) or
@@ -94,11 +95,14 @@ BhlParameters bhl;
 // Released by a Kokkos finalize hook so that the View does not outlive Kokkos.
 DvceArray5D<Real> bhl_cons_scratch;
 
+// Black hole mass in code units (G = c = M = 1).
+constexpr Real kMass = 1.0;
+
 // Boyer-Lindquist radius minus the Cartesian spheroidal radius. The shift is
 // M in Cartesian harmonic coordinates and zero with Kerr-Schild spatial
 // coordinates.
 #if CARTESIAN_HARMONIC_ENABLED
-constexpr Real kRShift = 1.0;
+constexpr Real kRShift = kMass;
 #else
 constexpr Real kRShift = 0.0;
 #endif
@@ -153,14 +157,40 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
   }
 }
 
+// Coordinate u^i of the wind at (x, y, z), in the mesh basis.
+KOKKOS_INLINE_FUNCTION
+void WindVelocity(const Real x, const Real y, const Real z, const Real r_BL,
+                  const Real spin, const Real ux_inf, Real u[3]) {
+#if HARMONIC_SLICED_KS_ENABLED
+  // The uniform wind has u^Y = 0 in Cartesian harmonic coordinates; express it
+  // in the mesh basis using u^i = (dx^i/dX^I) u^I.
+  Real jacobian[3][3];
+  cartesian_harmonic::SpatialJacobianAtKS(x, y, z, r_BL, spin, kMass, jacobian);
+  for (int i = 0; i < 3; ++i)
+    u[i] = jacobian[i][0] * ux_inf;
+#else
+  (void)x;
+  (void)y;
+  (void)z;
+  (void)r_BL;
+  (void)spin;
+  u[0] = ux_inf;
+  u[1] = 0.0;
+  u[2] = 0.0;
+#endif
+}
+
 // Primitive uu^i of the initial wind.
 //
 // For r_BL < wind_rmin, uu^i = 0: gas at rest in the normal frame (u^i != 0),
 // which is a valid state on both sides of the horizon. The initial data also
 // set density and internal energy to their floors there.
 //
-// For r_BL >= wind_rmin, the wind has u^i = (uu_inf, 0, 0), and u^t
-// follows from u^mu u_mu = -1. u^i is uniform in the mesh coordinates.
+// For r_BL >= wind_rmin, the wind has u^i = (ux_inf, 0, 0), and u^t
+// follows from u^mu u_mu = -1. u^i is uniform in
+// - the mesh coordinates, for KS and Cartesian harmonic;
+// - Cartesian harmonic coordinates, for harmonic-sliced KS (pulled back to the
+//   mesh in WindVelocity).
 // The metric is flat at infinity, so the coordinate speed |dx^i/dt| =
 // |u^i|/u^t tends to v_inf there. At finite r, the coordinate and
 // local-observer speeds differ from v_inf at O(M/r).
@@ -170,23 +200,37 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
 // alpha*u^t > gamma_max. Callers keep rho_inf and eint_inf in these cells.
 KOKKOS_INLINE_FUNCTION
 bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
-                     const Real r_BL, const Real wind_inner_radius,
-                     const Real asymptotic_four_velocity_x,
-                     const Real max_lorentz_factor, Real projected_velocity[3]) {
+                     const Real x, const Real y, const Real z, const Real r_BL,
+                     const Real spin, const Real wind_inner_radius,
+                     const Real ux_inf, const Real max_lorentz_factor,
+                     Real projected_velocity[3]) {
   projected_velocity[0] = projected_velocity[1] = projected_velocity[2] = 0.0;
   if (r_BL < wind_inner_radius)
     return true;
-  const Real ux = asymptotic_four_velocity_x;
-  const Real a = glower[0][0], b = 2.0 * glower[0][1] * ux,
-             c = glower[1][1] * SQR(ux) + 1.0;
-  const Real alpha2 = -1.0 / gupper[0][0];
-  const Real ut =
-      (a < 0.0) ? (b + sqrt(SQR(b) - 4.0 * a * c)) / (-2.0 * a) : 0.0;
-  if (!(a < 0.0 && sqrt(alpha2) * ut <= max_lorentz_factor))
+  const Real g_tt = glower[0][0];
+  if (!(g_tt < 0.0))
     return false;
-  projected_velocity[0] = ux;
+
+  Real u[3];
+  WindVelocity(x, y, z, r_BL, spin, ux_inf, u);
+  // Solve g_tt (u^t)^2 + b u^t + c = 0 with
+  //    b = 2 g_ti u^i
+  //    c = g_ij u^i u^j + 1
+  const Real b = 2.0 * (glower[0][1] * u[0] + glower[0][2] * u[1] +
+                        glower[0][3] * u[2]),
+             c = glower[1][1] * SQR(u[0]) + glower[2][2] * SQR(u[1]) +
+                 glower[3][3] * SQR(u[2]) +
+                 2.0 *
+                     (glower[1][2] * u[0] * u[1] + glower[1][3] * u[0] * u[2] +
+                      glower[2][3] * u[1] * u[2]) +
+                 1.0;
+  const Real alpha2 = -1.0 / gupper[0][0];
+  // future-directed (positive) root, given g_tt < 0
+  const Real ut = (b + sqrt(SQR(b) - 4.0 * g_tt * c)) / (-2.0 * g_tt);
+  if (!(sqrt(alpha2) * ut <= max_lorentz_factor))
+    return false;
   for (int d = 0; d < 3; ++d)
-    projected_velocity[d] += alpha2 * ut * gupper[0][d + 1];
+    projected_velocity[d] = u[d] + alpha2 * ut * gupper[0][d + 1];
   return true;
 }
 } // namespace
@@ -234,7 +278,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
   // Coordinate u^i of the wind, not the primitive uu^i (see InitialVelocity).
-  bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  bhl.ux_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
   // Also needed on restarts, by the volume history's initial-data subtraction.
   bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
@@ -344,7 +388,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const int nhydro = pmbp->phydro->nhydro;
   const int nvars = nhydro + pmbp->phydro->nscalars;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             uu_inf = bhl.uu_inf;
+             ux_inf = bhl.ux_inf;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
   const auto excision = pmbp->pcoord->excision_floor;
   const auto size = pmbp->pmb->mb_size;
@@ -383,8 +427,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
             w0(m, IDN, k, j, i) = rho_floor;
             w0(m, IEN, k, j, i) = eint_floor;
           }
-          if (!InitialVelocity(glower, gupper, r_BL, wind_rmin, uu_inf,
-                               gamma_max, uu)) {
+          if (!InitialVelocity(glower, gupper, x, y, z, r_BL, spin, wind_rmin,
+                               ux_inf, gamma_max, uu)) {
             ++nfb;
           }
         }
@@ -433,7 +477,7 @@ void BhlBoundary(Mesh *pm) {
   const Real gamma = phydro->peos->eos_data.gamma;
   const Real gamma_max = phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
+             ux_inf = bhl.ux_inf, wind_rmin = bhl.wind_rmin;
   const int starts[3] = {indcs.is, indcs.js, indcs.ks};
   const int ends[3] = {indcs.ie, indcs.je, indcs.ke};
   const int ncells[3] = {indcs.nx1 + 2 * indcs.ng,
@@ -535,9 +579,9 @@ void BhlBoundary(Mesh *pm) {
           if (dir == 0 && !low) {
             Real uu[3];
             InitialVelocity(
-                glower, gupper,
-                BoyerLindquistRadius(x, y, z, false, coord.bh_spin), wind_rmin,
-                uu_inf, gamma_max, uu);
+                glower, gupper, x, y, z,
+                BoyerLindquistRadius(x, y, z, false, coord.bh_spin),
+                coord.bh_spin, wind_rmin, ux_inf, gamma_max, uu);
             w0(m, IDN, k, j, i) = rho_inf;
             w0(m, IEN, k, j, i) = eint_inf;
             w0(m, IVX, k, j, i) = uu[0];
@@ -708,7 +752,7 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
   const auto w0 = pm->pmb_pack->phydro->w0;
   const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
+             ux_inf = bhl.ux_inf, wind_rmin = bhl.wind_rmin;
   const int nji = indcs.nx2 * indcs.nx1;
   const int nkji = indcs.nx3 * nji;
   Kokkos::parallel_reduce(
@@ -757,8 +801,8 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
         // uu^i = 0 there, so u_i = 0 and T^t_i[initial data] = 0 either way.
         // Excised cells need no treatment: they all lie at r_BL <= horizon.
         Real uu_init[3], u_upper_init[4], u_lower_init[4];
-        InitialVelocity(glower, gupper, r_BL, wind_rmin, uu_inf, gamma_max,
-                        uu_init);
+        InitialVelocity(glower, gupper, x, y, z, r_BL, spin, wind_rmin, ux_inf,
+                        gamma_max, uu_init);
         FourVelocity(glower, gupper, uu_init, u_upper_init, u_lower_init);
         const Real enthalpy_init = rho_inf + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
