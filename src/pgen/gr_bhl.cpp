@@ -51,7 +51,9 @@
 //!     (default flux_radii, capped by volume_integral_rmax), active cells only.
 //!     Gr_i = int sqrt(-g) (T^{mu nu}/2) d_i g_{mu nu} d^3x (GR force on gas),
 //!     Nw_i = int rho*x_i/|x|^3 d^3x (Newtonian force on hole),
-//!     T^t_i = int sqrt(-g) T^t_i d^3x.
+//!     dT^t_i = int sqrt(-g) (T^t_i - T^t_i[initial data]) d^3x, the initial
+//!     state re-evaluated cell by cell on the current mesh.
+//!     Labels must fit history.cpp's 10-character header field.
 //! Angular sampling: flux_nlev (default 5); interpolation: flux_ninterp
 //! (default 2*nghost). All radii are Boyer-Lindquist radii r_BL. Surfaces of
 //! constant r_BL are spheroids of radius rs = r_BL - r_shift built like
@@ -240,6 +242,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
   // Coordinate u^x of the wind, not the primitive uu^x (see the file header).
   bhl.uu_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  // Also needed on restarts, by the volume history's initial-data subtraction.
   bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
   user_hist_func = BhlHistory;
@@ -630,8 +633,8 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 }
 
 //----------------------------------------------------------------------------------------
-// Integrate GR forces, Newtonian force estimates, and momentum over one radial
-// mask.
+// Integrate GR forces, Newtonian force estimates, and momentum relative to the
+// initial data over one radial mask.
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[index];
   const auto indcs = pm->mb_indcs;
@@ -639,9 +642,13 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = pm->pmb_pack->phydro->peos->eos_data.gamma;
   const auto w0 = pm->pmb_pack->phydro->w0;
+  const Real dfloor = pm->pmb_pack->phydro->peos->eos_data.dfloor;
+  const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
+  const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
+             uu_inf = bhl.uu_inf, wind_rmin = bhl.wind_rmin;
   pdata->nhist = 9;
-  const char *labels[] = {"Gr_x", "Gr_y",  "Gr_z",  "Nw_x", "Nw_y",
-                          "Nw_z", "T^t_x", "T^t_y", "T^t_z"};
+  const char *labels[] = {"Gr_x", "Gr_y",   "Gr_z",   "Nw_x",  "Nw_y",
+                          "Nw_z", "dT^t_x", "dT^t_y", "dT^t_z"};
   for (int n = 0; n < pdata->nhist; ++n)
     pdata->label[n] = labels[n];
   pdata->symmetry_factor = bhl.symmetry_factor;
@@ -686,6 +693,14 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
         const Real sqrt_mg = SqrtMinusDetMetric(glower, gupper);
         const Real rad2 = SQR(x) + SQR(y) + SQR(z);
         const Real pos[3] = {x, y, z};
+        // Initial-data state of this cell (never excised: r_BL > horizon).
+        Real uu_bg[3], u_bg[4], ucov_bg[4];
+        const Real rho_bg = InitialVelocity(glower, gupper, r_bl, wind_rmin,
+                                            uu_inf, gamma_max, uu_bg)
+                                ? rho_inf
+                                : dfloor;
+        FourVelocity(glower, gupper, uu_bg, u_bg, ucov_bg);
+        const Real enthalpy_bg = rho_bg + gamma * eint_inf;
         for (int d = 0; d < 3; ++d) {
           Real source = 0.0;
           // Contract the symmetric stress tensor with the metric derivative.
@@ -700,8 +715,9 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int index) {
           }
           accum.the_array[d] += vol * sqrt_mg * source;
           accum.the_array[3 + d] += vol * rho * pos[d] / (rad2 * sqrt(rad2));
-          accum.the_array[6 + d] +=
-              vol * sqrt_mg * enthalpy * u[0] * ucov[d + 1];
+          accum.the_array[6 + d] += vol * sqrt_mg *
+                                    (enthalpy * u[0] * ucov[d + 1] -
+                                     enthalpy_bg * u_bg[0] * ucov_bg[d + 1]);
         }
       },
       sum);
