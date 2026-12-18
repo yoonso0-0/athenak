@@ -5,16 +5,20 @@
 //========================================================================================
 //! \file gr_bhl.cpp
 //! \brief GR hydro BHL accretion onto a Kerr black hole (G = c = M = 1),
-//! with the wind entering at outer_x1. The coordinates are Cartesian KS,
-//! Cartesian harmonic (-DCARTESIAN_HARMONIC=ON), or harmonic-sliced
-//! Cartesian KS (-DHARMONIC_SLICED_KS=ON).
+//! with the wind blowing toward -x, optionally inclined toward -z. The
+//! coordinates are Cartesian KS, Cartesian harmonic (-DCARTESIAN_HARMONIC=ON),
+//! or harmonic-sliced Cartesian KS (-DHARMONIC_SLICED_KS=ON).
 //!
 //! Wind and the meaning of v_inf
 //! -----------------------------
 //! <problem> parameters rho_inf, v_inf, and cs_inf (relativistic sound speed)
 //! set the wind. v_inf is the wind speed relative to the hole at infinity.
-//! The initial data prescribe the coordinate components of the 4-velocity,
-//!   u^i = dx^i/dtau = (-U, 0, 0),  U = v_inf/sqrt(1 - v_inf^2),
+//! wind_inclination (degrees, default 0) tilts the wind from the equatorial
+//! plane toward the spin axis: the wind blows toward -x and, for a positive
+//! angle, toward -z. The initial data prescribe the coordinate components of
+//! the 4-velocity,
+//!   u^i = dx^i/dtau = -U (cos(incl), 0, sin(incl)),
+//!   U = v_inf/sqrt(1 - v_inf^2),
 //! uniform for r_BL >= wind_rmin (u^i = 0 inside), with u^t from
 //! u^mu u_mu = -1, rho = rho_inf, eint from cs_inf, and passive scalars zero
 //! (see InitialVelocity()). u^i is uniform in the mesh coordinates for KS and
@@ -41,11 +45,12 @@
 //!   starts from the same physical state as the Cartesian harmonic chart on
 //!   the common T slice.
 //!
-//! Boundaries: the outer_x1 ghost cells hold this initial state evaluated at
-//! the ghost cell centers, with the same wind_rmin and fallback rules, so
-//! the inflow continues the initial data in every chart. Other faces use
-//! primitive diode outflow: copy the adjacent active state and clip inflowing
-//! normal velocity.
+//! Boundaries: the ghost cells of each user face that the wind flows into
+//! (outer_x1, plus outer_x3 for a positive inclination or inner_x3 for a
+//! negative one) hold this initial state evaluated at the ghost cell centers,
+//! with the same wind_rmin and fallback rules, so the inflow continues the
+//! initial data in every chart. Other faces use primitive diode outflow: copy
+//! the adjacent active state and clip inflowing normal velocity.
 //!
 //! History (user_hist=true, 3D), one file <basename>.user.<tag>.hst per tag.
 //! Column labels must fit history.cpp's 10-character header field.
@@ -72,9 +77,10 @@
 //! Cartesian harmonic chart and 0 with Kerr-Schild spatial coordinates (KS and
 //! harmonic-sliced KS), where sqrt(-g) of the Cartesian coordinates is also 1.
 //!
-//! Symmetry: a reflecting face at z = 0 (any spin) or y = 0 (a = 0 only) is a
-//! mirror plane. Spheres sample mirror images, volume sums are scaled, and
-//! components odd under the reflection are zero, so all values are full-domain.
+//! Symmetry: a reflecting face at z = 0 (zero inclination only; any spin) or
+//! y = 0 (a = 0 only) is a mirror plane. Spheres sample mirror images, volume
+//! sums are scaled, and components odd under the reflection are zero, so all
+//! values are full-domain.
 //! The headers record symmetry_factor (2 or 4).
 
 #include <algorithm>
@@ -145,8 +151,8 @@ template <> struct reduction_identity<VolumeSum> {
 namespace {
 
 struct BhlParameters {
-  // ux_inf is the coordinate u^x of the prescribed wind.
-  Real rho_inf, eint_inf, ux_inf, wind_rmin;
+  // ux_inf and uz_inf are the coordinate u^x and u^z of the wind.
+  Real rho_inf, eint_inf, ux_inf, uz_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
   // +1 (-1) if the mesh covers x_d >= 0 (<= 0) with a reflecting face at
@@ -219,9 +225,9 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
 
 // Coordinate u^i of the wind at mesh point (x, y, z), with r_bl its
 // Boyer-Lindquist radius. In KS and in the Cartesian harmonic chart the wind
-// is uniform in the mesh coordinates, u^i = (ux_inf, 0, 0).
+// is uniform in the mesh coordinates, u^i = (ux_inf, 0, uz_inf).
 // With HARMONIC_SLICED_KS the wind is uniform in the Cartesian harmonic chart
-// instead, u^I = (ux_inf, 0, 0), and is pulled back to the Kerr-Schild
+// instead, u^I = (ux_inf, 0, uz_inf), and is pulled back to the Kerr-Schild
 // spatial coordinates of the mesh. The charts share the time T and are related
 // by x^p = X^p + M n^p (see cartesian_harmonic.hpp), so
 //   u^p = Lambda^p_I u^I,   Lambda^p_I = dx^p/dX^I = delta^p_I + M d_I n^p,
@@ -229,10 +235,11 @@ void FourVelocity(const Real glower[][4], const Real gupper[][4],
 // unchanged and follows from normalization in either chart.
 KOKKOS_INLINE_FUNCTION
 void WindVelocity(const Real x, const Real y, const Real z, const Real r_bl,
-                  const Real a, const Real ux_inf, Real u[3]) {
+                  const Real a, const Real ux_inf, const Real uz_inf,
+                  Real u[3]) {
   u[0] = ux_inf;
   u[1] = 0.0;
-  u[2] = 0.0;
+  u[2] = uz_inf;
 #if HARMONIC_SLICED_KS_ENABLED
   using cartesian_harmonic::Dual;
   using cartesian_harmonic::MakeDual;
@@ -251,7 +258,7 @@ void WindVelocity(const Real x, const Real y, const Real z, const Real r_bl,
   const Dual nhat[3] = {(rsph * x_harm + a * y_harm) / rsph2_a2,
                         (rsph * y_harm - a * x_harm) / rsph2_a2,
                         z_harm / rsph};
-  const Real u_harm[3] = {ux_inf, 0.0, 0.0};
+  const Real u_harm[3] = {ux_inf, 0.0, uz_inf};
   for (int p = 0; p < 3; ++p) {
     for (int i = 0; i < 3; ++i)
       u[p] += mass * nhat[p].d[i] * u_harm[i];
@@ -276,10 +283,10 @@ KOKKOS_INLINE_FUNCTION
 bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
                      const Real x, const Real y, const Real z, const Real r_bl,
                      const Real spin, const Real wind_rmin, const Real ux_inf,
-                     const Real gamma_max, Real uu[3]) {
+                     const Real uz_inf, const Real gamma_max, Real uu[3]) {
   Real u[3] = {0.0, 0.0, 0.0};
   if (r_bl >= wind_rmin)
-    WindVelocity(x, y, z, r_bl, spin, ux_inf, u);
+    WindVelocity(x, y, z, r_bl, spin, ux_inf, uz_inf, u);
   // g_tt (u^t)^2 + 2 g_ti u^i u^t + g_ij u^i u^j + 1 = 0
   const Real a = glower[0][0],
              b = 2.0 * (glower[0][1] * u[0] + glower[0][2] * u[1] +
@@ -342,8 +349,20 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Fatal("Require rho_inf > 0, 0 <= v_inf < 1, and 0 < cs_inf^2 < gamma-1.");
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
-  // Coordinate u^x of the wind, not the primitive uu^x (see the file header).
-  bhl.ux_inf = -v_inf / std::sqrt(1.0 - SQR(v_inf));
+  // Coordinate u^i of the wind, not the primitive uu^i (see the file header).
+  const Real inclination =
+      pin->GetOrAddReal("problem", "wind_inclination", 0.0);
+  const Real incl_rad = inclination * M_PI / 180.0;
+  const Real uwind = v_inf / std::sqrt(1.0 - SQR(v_inf));
+  bhl.ux_inf = -uwind * std::cos(incl_rad);
+  bhl.uz_inf = -uwind * std::sin(incl_rad);
+  // An inclined wind breaks the z = 0 mirror symmetry.
+  if (bhl.uz_inf != 0.0 &&
+      (pmy_mesh_->mesh_bcs[4] == BoundaryFlag::reflect ||
+       pmy_mesh_->mesh_bcs[5] == BoundaryFlag::reflect)) {
+    Fatal("A reflecting x3 face (z = 0 mirror plane) requires "
+          "wind_inclination = 0.");
+  }
   // Also needed on restarts, by the volume history's initial-data subtraction.
   bhl.wind_rmin = pin->GetOrAddReal("problem", "wind_rmin", 3.0);
   user_bcs_func = BhlBoundary;
@@ -441,7 +460,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   if (global_variable::my_rank == 0) {
     std::cout << "GR BHL wind: rho_inf=" << bhl.rho_inf << " v_inf=" << v_inf
               << " cs_inf=" << cs_inf << " eint_inf=" << bhl.eint_inf
-              << std::endl;
+              << " inclination=" << inclination << " deg" << std::endl;
   }
   if (restart)
     return;
@@ -452,7 +471,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const int nhydro = pmbp->phydro->nhydro;
   const int nvars = nhydro + pmbp->phydro->nscalars;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             ux_inf = bhl.ux_inf;
+             ux_inf = bhl.ux_inf, uz_inf = bhl.uz_inf;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
   const auto excision = pmbp->pcoord->excision_floor;
   const auto size = pmbp->pmb->mb_size;
@@ -487,7 +506,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
           ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
           if (!InitialVelocity(glower, gupper, x, y, z,
                                BoyerLindquistRadius(x, y, z, false, spin),
-                               spin, wind_rmin, ux_inf, gamma_max, uu)) {
+                               spin, wind_rmin, ux_inf, uz_inf, gamma_max,
+                               uu)) {
             w0(m, IDN, k, j, i) = dfloor;
             ++nfb;
           }
@@ -531,7 +551,11 @@ void BhlBoundary(Mesh *pm) {
   const Real dfloor = phydro->peos->eos_data.dfloor;
   const Real gamma_max = phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             ux_inf = bhl.ux_inf, wind_rmin = bhl.wind_rmin;
+             ux_inf = bhl.ux_inf, uz_inf = bhl.uz_inf,
+             wind_rmin = bhl.wind_rmin;
+  // Coordinate u^i of the wind along each axis; it flows in through the inner
+  // face where positive and through the outer face where negative.
+  const Real uwind[3] = {ux_inf, 0.0, uz_inf};
   const int starts[3] = {indcs.is, indcs.js, indcs.ks};
   const int ends[3] = {indcs.ie, indcs.je, indcs.ke};
   const int ncells[3] = {indcs.nx1 + 2 * indcs.ng,
@@ -595,6 +619,7 @@ void BhlBoundary(Mesh *pm) {
     lower[dir] = 0;
     upper[dir] = ncells[dir] - 1;
     const int start = starts[dir], end = ends[dir];
+    const bool inflow_lo = uwind[dir] > 0.0, inflow_hi = uwind[dir] < 0.0;
     par_for(
         "bhl_boundary", DevExeSpace(), 0, pm->pmb_pack->nmb_thispack - 1,
         lower[2], upper[2], lower[1], upper[1], lower[0], upper[0],
@@ -628,14 +653,14 @@ void BhlBoundary(Mesh *pm) {
           ComputeMetricAndInverse(x, y, z, false, coord.bh_spin, glower,
                                   gupper);
 
-          // Prescribe the initial-data state on the upstream face; copy and
-          // clip the other boundary states.
-          if (dir == 0 && !low) {
+          // Prescribe the initial-data state on the faces the wind flows
+          // into; copy and clip the other boundary states.
+          if (low ? inflow_lo : inflow_hi) {
             Real uu[3];
             const bool wind = InitialVelocity(
                 glower, gupper, x, y, z,
                 BoyerLindquistRadius(x, y, z, false, coord.bh_spin),
-                coord.bh_spin, wind_rmin, ux_inf, gamma_max, uu);
+                coord.bh_spin, wind_rmin, ux_inf, uz_inf, gamma_max, uu);
             w0(m, IDN, k, j, i) = wind ? rho_inf : dfloor;
             w0(m, IEN, k, j, i) = eint_inf;
             w0(m, IVX, k, j, i) = uu[0];
@@ -854,7 +879,8 @@ void IntegrateVolumeHistory(Mesh *pm, const Real rmin, const Real rmax,
   const Real dfloor = pm->pmb_pack->phydro->peos->eos_data.dfloor;
   const Real gamma_max = pm->pmb_pack->phydro->peos->eos_data.gamma_max;
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
-             ux_inf = bhl.ux_inf, wind_rmin = bhl.wind_rmin;
+             ux_inf = bhl.ux_inf, uz_inf = bhl.uz_inf,
+             wind_rmin = bhl.wind_rmin;
   const int nji = indcs.nx2 * indcs.nx1;
   const int nkji = indcs.nx3 * nji;
   Kokkos::parallel_reduce(
@@ -895,7 +921,8 @@ void IntegrateVolumeHistory(Mesh *pm, const Real rmin, const Real rmax,
         // Initial-data state of this cell (never excised: r_BL > horizon).
         Real uu_bg[3], u_bg[4], ucov_bg[4];
         const Real rho_bg = InitialVelocity(glower, gupper, x, y, z, r_bl, spin,
-                                            wind_rmin, ux_inf, gamma_max, uu_bg)
+                                            wind_rmin, ux_inf, uz_inf,
+                                            gamma_max, uu_bg)
                                 ? rho_inf
                                 : dfloor;
         FourVelocity(glower, gupper, uu_bg, u_bg, ucov_bg);
