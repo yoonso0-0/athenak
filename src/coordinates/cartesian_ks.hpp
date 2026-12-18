@@ -379,4 +379,13 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
 }
 
 
+//----------------------------------------------------------------------------------------
+//! \fn Real SqrtMinusDetMetric
+//! \brief sqrt(-det g), identically 1 in Cartesian Kerr-Schild and Minkowski.
+
+KOKKOS_INLINE_FUNCTION
+Real SqrtMinusDetMetric(const Real [][4], const Real [][4]) {
+  return 1.0;
+}
+
 #endif // COORDINATES_CARTESIAN_KS_HPP_
