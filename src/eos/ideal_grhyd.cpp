@@ -139,11 +139,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                            dfloor_used, efloor_used, c2p_failure, iter_used);
 
       // apply velocity ceiling if necessary
-      Real tmp = glower[1][1]*SQR(w.vx)
-               + glower[2][2]*SQR(w.vy)
-               + glower[3][3]*SQR(w.vz)
-               + 2.0*glower[1][2]*w.vx*w.vy + 2.0*glower[1][3]*w.vx*w.vz
-               + 2.0*glower[2][3]*w.vy*w.vz;
+      // (summed in the order of symmetric_sums.hpp)
+      Real tmp = SpatialNormSq(glower, w.vx, w.vy, w.vz);
       Real lor = sqrt(1.0+tmp);
       if (lor > eos.gamma_max) {
         vceiling_used = true;

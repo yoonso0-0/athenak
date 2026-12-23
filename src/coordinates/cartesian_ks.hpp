@@ -25,6 +25,7 @@
 #include "globals.hpp"
 #include "mesh/mesh.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/symmetric_sums.hpp"
 
 // #define SMALL_NUMBER 1.0e-5
 
@@ -61,25 +62,21 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
   l_lower[2] = (r*y - (a)*x)/( SQR(r) + SQR(a) );
   l_lower[3] = z/r;
 
-  // g_nm = f*l_n*l_m + eta_nm, where eta_nm is Minkowski metric
+  // g_nm = f*l_n*l_m + eta_nm, where eta_nm is Minkowski metric. The two l factors
+  // are multiplied first, so g_nm is bitwise symmetric in n and m and the x-y swap of
+  // a rotation about z maps each component onto its image (see symmetric_sums.hpp).
   Real f = 2.0 * SQR(r)*r / (SQR(SQR(r)) + SQR(a)*SQR(z));
   if (minkowski) {f=0.0;}
-  glower[0][0] = f * l_lower[0]*l_lower[0] - 1.0;
-  glower[0][1] = f * l_lower[0]*l_lower[1];
-  glower[0][2] = f * l_lower[0]*l_lower[2];
-  glower[0][3] = f * l_lower[0]*l_lower[3];
-  glower[1][0] = glower[0][1];
-  glower[1][1] = f * l_lower[1]*l_lower[1] + 1.0;
-  glower[1][2] = f * l_lower[1]*l_lower[2];
-  glower[1][3] = f * l_lower[1]*l_lower[3];
-  glower[2][0] = glower[0][2];
-  glower[2][1] = glower[1][2];
-  glower[2][2] = f * l_lower[2]*l_lower[2] + 1.0;
-  glower[2][3] = f * l_lower[2]*l_lower[3];
-  glower[3][0] = glower[0][3];
-  glower[3][1] = glower[1][3];
-  glower[3][2] = glower[2][3];
-  glower[3][3] = f * l_lower[3]*l_lower[3] + 1.0;
+  for (int n=0; n<4; ++n) {
+    for (int m=n; m<4; ++m) {
+      glower[n][m] = f * (l_lower[n]*l_lower[m]);
+      glower[m][n] = glower[n][m];
+    }
+  }
+  glower[0][0] -= 1.0;
+  glower[1][1] += 1.0;
+  glower[2][2] += 1.0;
+  glower[3][3] += 1.0;
 
   // Set contravariant components
   // null vector l
@@ -90,22 +87,16 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
   l_upper[3] = l_lower[3];
 
   // g^nm = -f*l^n*l^m + eta^nm, where eta^nm is Minkowski metric
-  gupper[0][0] = -f * l_upper[0]*l_upper[0] - 1.0;
-  gupper[0][1] = -f * l_upper[0]*l_upper[1];
-  gupper[0][2] = -f * l_upper[0]*l_upper[2];
-  gupper[0][3] = -f * l_upper[0]*l_upper[3];
-  gupper[1][0] = gupper[0][1];
-  gupper[1][1] = -f * l_upper[1]*l_upper[1] + 1.0;
-  gupper[1][2] = -f * l_upper[1]*l_upper[2];
-  gupper[1][3] = -f * l_upper[1]*l_upper[3];
-  gupper[2][0] = gupper[0][2];
-  gupper[2][1] = gupper[1][2];
-  gupper[2][2] = -f * l_upper[2]*l_upper[2] + 1.0;
-  gupper[2][3] = -f * l_upper[2]*l_upper[3];
-  gupper[3][0] = gupper[0][3];
-  gupper[3][1] = gupper[1][3];
-  gupper[3][2] = gupper[2][3];
-  gupper[3][3] = -f * l_upper[3]*l_upper[3] + 1.0;
+  for (int n=0; n<4; ++n) {
+    for (int m=n; m<4; ++m) {
+      gupper[n][m] = -f * (l_upper[n]*l_upper[m]);
+      gupper[m][n] = gupper[n][m];
+    }
+  }
+  gupper[0][0] -= 1.0;
+  gupper[1][1] += 1.0;
+  gupper[2][2] += 1.0;
+  gupper[3][3] += 1.0;
 
   return;
 }
@@ -337,59 +328,22 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
     df_dx3 = 0.0;
   }
 
-  // Set x-derivatives of covariant components
-  dg_dx1[0][0] = df_dx1*llower[0]*llower[0] + f*dl0_dx1*llower[0] + f*llower[0]*dl0_dx1;
-  dg_dx1[0][1] = df_dx1*llower[0]*llower[1] + f*dl0_dx1*llower[1] + f*llower[0]*dl1_dx1;
-  dg_dx1[0][2] = df_dx1*llower[0]*llower[2] + f*dl0_dx1*llower[2] + f*llower[0]*dl2_dx1;
-  dg_dx1[0][3] = df_dx1*llower[0]*llower[3] + f*dl0_dx1*llower[3] + f*llower[0]*dl3_dx1;
-  dg_dx1[1][0] = dg_dx1[0][1];
-  dg_dx1[1][1] = df_dx1*llower[1]*llower[1] + f*dl1_dx1*llower[1] + f*llower[1]*dl1_dx1;
-  dg_dx1[1][2] = df_dx1*llower[1]*llower[2] + f*dl1_dx1*llower[2] + f*llower[1]*dl2_dx1;
-  dg_dx1[1][3] = df_dx1*llower[1]*llower[3] + f*dl1_dx1*llower[3] + f*llower[1]*dl3_dx1;
-  dg_dx1[2][0] = dg_dx1[0][2];
-  dg_dx1[2][1] = dg_dx1[1][2];
-  dg_dx1[2][2] = df_dx1*llower[2]*llower[2] + f*dl2_dx1*llower[2] + f*llower[2]*dl2_dx1;
-  dg_dx1[2][3] = df_dx1*llower[2]*llower[3] + f*dl2_dx1*llower[3] + f*llower[2]*dl3_dx1;
-  dg_dx1[3][0] = dg_dx1[0][3];
-  dg_dx1[3][1] = dg_dx1[1][3];
-  dg_dx1[3][2] = dg_dx1[2][3];
-  dg_dx1[3][3] = df_dx1*llower[3]*llower[3] + f*dl3_dx1*llower[3] + f*llower[3]*dl3_dx1;
-
-  // Set y-derivatives of covariant components
-  dg_dx2[0][0] = df_dx2*llower[0]*llower[0] + f*dl0_dx2*llower[0] + f*llower[0]*dl0_dx2;
-  dg_dx2[0][1] = df_dx2*llower[0]*llower[1] + f*dl0_dx2*llower[1] + f*llower[0]*dl1_dx2;
-  dg_dx2[0][2] = df_dx2*llower[0]*llower[2] + f*dl0_dx2*llower[2] + f*llower[0]*dl2_dx2;
-  dg_dx2[0][3] = df_dx2*llower[0]*llower[3] + f*dl0_dx2*llower[3] + f*llower[0]*dl3_dx2;
-  dg_dx2[1][0] = dg_dx2[0][1];
-  dg_dx2[1][1] = df_dx2*llower[1]*llower[1] + f*dl1_dx2*llower[1] + f*llower[1]*dl1_dx2;
-  dg_dx2[1][2] = df_dx2*llower[1]*llower[2] + f*dl1_dx2*llower[2] + f*llower[1]*dl2_dx2;
-  dg_dx2[1][3] = df_dx2*llower[1]*llower[3] + f*dl1_dx2*llower[3] + f*llower[1]*dl3_dx2;
-  dg_dx2[2][0] = dg_dx2[0][2];
-  dg_dx2[2][1] = dg_dx2[1][2];
-  dg_dx2[2][2] = df_dx2*llower[2]*llower[2] + f*dl2_dx2*llower[2] + f*llower[2]*dl2_dx2;
-  dg_dx2[2][3] = df_dx2*llower[2]*llower[3] + f*dl2_dx2*llower[3] + f*llower[2]*dl3_dx2;
-  dg_dx2[3][0] = dg_dx2[0][3];
-  dg_dx2[3][1] = dg_dx2[1][3];
-  dg_dx2[3][2] = dg_dx2[2][3];
-  dg_dx2[3][3] = df_dx2*llower[3]*llower[3] + f*dl3_dx2*llower[3] + f*llower[3]*dl3_dx2;
-
-  // Set phi-derivatives of covariant components
-  dg_dx3[0][0] = df_dx3*llower[0]*llower[0] + f*dl0_dx3*llower[0] + f*llower[0]*dl0_dx3;
-  dg_dx3[0][1] = df_dx3*llower[0]*llower[1] + f*dl0_dx3*llower[1] + f*llower[0]*dl1_dx3;
-  dg_dx3[0][2] = df_dx3*llower[0]*llower[2] + f*dl0_dx3*llower[2] + f*llower[0]*dl2_dx3;
-  dg_dx3[0][3] = df_dx3*llower[0]*llower[3] + f*dl0_dx3*llower[3] + f*llower[0]*dl3_dx3;
-  dg_dx3[1][0] = dg_dx3[0][1];
-  dg_dx3[1][1] = df_dx3*llower[1]*llower[1] + f*dl1_dx3*llower[1] + f*llower[1]*dl1_dx3;
-  dg_dx3[1][2] = df_dx3*llower[1]*llower[2] + f*dl1_dx3*llower[2] + f*llower[1]*dl2_dx3;
-  dg_dx3[1][3] = df_dx3*llower[1]*llower[3] + f*dl1_dx3*llower[3] + f*llower[1]*dl3_dx3;
-  dg_dx3[2][0] = dg_dx3[0][2];
-  dg_dx3[2][1] = dg_dx3[1][2];
-  dg_dx3[2][2] = df_dx3*llower[2]*llower[2] + f*dl2_dx3*llower[2] + f*llower[2]*dl2_dx3;
-  dg_dx3[2][3] = df_dx3*llower[2]*llower[3] + f*dl2_dx3*llower[3] + f*llower[2]*dl3_dx3;
-  dg_dx3[3][0] = dg_dx3[0][3];
-  dg_dx3[3][1] = dg_dx3[1][3];
-  dg_dx3[3][2] = dg_dx3[2][3];
-  dg_dx3[3][3] = df_dx3*llower[3]*llower[3] + f*dl3_dx3*llower[3] + f*llower[3]*dl3_dx3;
+  // d_k g_nm = (d_k f) l_n l_m + f (d_k l_n l_m + l_n d_k l_m). Each product of two
+  // l factors is formed first, so the result is bitwise symmetric in n and m and the
+  // rotation symmetry is kept (see symmetric_sums.hpp).
+  const Real dl_dx[4][3] = {{dl0_dx1, dl0_dx2, dl0_dx3}, {dl1_dx1, dl1_dx2, dl1_dx3},
+                            {dl2_dx1, dl2_dx2, dl2_dx3}, {dl3_dx1, dl3_dx2, dl3_dx3}};
+  const Real df_dx[3] = {df_dx1, df_dx2, df_dx3};
+  Real (*dg_dx[3])[4] = {dg_dx1, dg_dx2, dg_dx3};
+  for (int k=0; k<3; ++k) {
+    for (int n=0; n<4; ++n) {
+      for (int m=n; m<4; ++m) {
+        dg_dx[k][n][m] = df_dx[k] * (llower[n]*llower[m])
+                       + f * (dl_dx[n][k]*llower[m] + llower[n]*dl_dx[m][k]);
+        dg_dx[k][m][n] = dg_dx[k][n][m];
+      }
+    }
+  }
 
   return;
 }
@@ -482,9 +436,8 @@ KOKKOS_INLINE_FUNCTION
 Real SqrtMinusDetMetric(const Real glower[][4], const Real gupper[][4]) {
 #if CARTESIAN_HARMONIC_ENABLED
   // det g = -alpha^2 det(gamma_ij), alpha^2 = -1/g^00
-  Real det3 = adm::SpatialDet(glower[1][1], glower[1][2], glower[1][3],
-                              glower[2][2], glower[2][3], glower[3][3]);
-  return sqrt(-det3/gupper[0][0]);
+  // (determinant in the order of symmetric_sums.hpp)
+  return sqrt(-SpatialMetricDet(glower)/gupper[0][0]);
 #else
   return 1.0;
 #endif

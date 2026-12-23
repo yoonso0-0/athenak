@@ -29,6 +29,7 @@
 #include "coordinates/cartesian_ks.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/symmetric_sums.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
 #include "geodesic-grid/spherical_grid.hpp"
@@ -147,11 +148,8 @@ std::vector<Real> ParseRadii(const std::string &name, std::string list) {
 KOKKOS_INLINE_FUNCTION
 void GetFourVelocity(const Real glower[][4], const Real gupper[][4],
                      const Real uu_prim[3], Real u_upper[4], Real u_lower[4]) {
-  Real q = 0.0;
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 3; ++j)
-      q += glower[i + 1][j + 1] * uu_prim[i] * uu_prim[j];
-  }
+  // (summed in the order of symmetric_sums.hpp, as in SingleP2C_IdealGRHyd())
+  const Real q = SpatialNormSq(glower, uu_prim[0], uu_prim[1], uu_prim[2]);
   const Real lorentz = sqrt(1.0 + q);
   const Real alpha = sqrt(-1.0 / gupper[0][0]);
 
@@ -159,11 +157,8 @@ void GetFourVelocity(const Real glower[][4], const Real gupper[][4],
 
   for (int i = 1; i < 4; ++i)
     u_upper[i] = uu_prim[i - 1] - alpha * lorentz * gupper[0][i];
-  for (int i = 0; i < 4; ++i) {
-    u_lower[i] = 0.0;
-    for (int j = 0; j < 4; ++j)
-      u_lower[i] += glower[i][j] * u_upper[j];
-  }
+  for (int i = 0; i < 4; ++i)
+    u_lower[i] = LowerIndex(glower, u_upper, i);
 }
 
 // Primitive uu^i of the initial wind.
@@ -217,14 +212,10 @@ bool InitialVelocity(const Real glower[][4], const Real gupper[][4],
   // Solve g_tt (u^t)^2 + b u^t + c = 0 with
   //    b = 2 g_ti u^i
   //    c = g_ij u^i u^j + 1
-  const Real b =
-      2.0 * (glower[0][1] * u[0] + glower[0][2] * u[1] + glower[0][3] * u[2]);
-  const Real c =
-      glower[1][1] * SQR(u[0]) + glower[2][2] * SQR(u[1]) +
-      glower[3][3] * SQR(u[2]) +
-      2.0 * (glower[1][2] * u[0] * u[1] + glower[1][3] * u[0] * u[2] +
-             glower[2][3] * u[1] * u[2]) +
-      1.0;
+  // with the spatial sums in the order of symmetric_sums.hpp
+  const Real b = 2.0 * SpatialSum(glower[0][1] * u[0], glower[0][2] * u[1],
+                                  glower[0][3] * u[2]);
+  const Real c = SpatialNormSq(glower, u[0], u[1], u[2]) + 1.0;
   const Real alpha2 = -1.0 / gupper[0][0];
 
   // future-directed (positive) root, given g_tt < 0
@@ -285,8 +276,24 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddReal("problem", "wind_inclination", 0.0);
   const Real incl_rad = inclination * M_PI / 180.0;
   const Real uwind = v_inf / std::sqrt(1.0 - SQR(v_inf));
-  bhl.ux_inf = -uwind * std::cos(incl_rad);
-  bhl.uz_inf = -uwind * std::sin(incl_rad);
+  // Round a direction cosine that vanishes analytically to exactly zero.
+  // In floating point cos(pi/2) is 6e-17, not 0. BhlBoundary picks the inflow
+  // faces from the sign of each component, so at 90 degrees that residue made
+  // outer_x1 an inflow face while inner_x1 and the x2 faces were outflow,
+  // breaking the axisymmetry of a wind along the spin axis. The residue
+  // also entered the initial data.
+  Real cos_incl = std::cos(incl_rad), sin_incl = std::sin(incl_rad);
+  constexpr Real kAxisTol = 1.0e-12;
+  if (std::abs(cos_incl) < kAxisTol) {
+    cos_incl = 0.0;
+    sin_incl = std::copysign(1.0, sin_incl);
+  }
+  if (std::abs(sin_incl) < kAxisTol) {
+    sin_incl = 0.0;
+    cos_incl = std::copysign(1.0, cos_incl);
+  }
+  bhl.ux_inf = -uwind * cos_incl;
+  bhl.uz_inf = -uwind * sin_incl;
   // An inclined wind breaks the z = 0 mirror symmetry.
   if (bhl.uz_inf != 0.0 && (pmy_mesh_->mesh_bcs[4] == BoundaryFlag::reflect ||
                             pmy_mesh_->mesh_bcs[5] == BoundaryFlag::reflect)) {
@@ -470,11 +477,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 namespace {
 
 //----------------------------------------------------------------------------------------
-// Ghost cells on inflow faces (outer_x1, plus outer_x3 or inner_x3 for positive
-// or negative inclination) hold the initial wind at the ghost cell centers,
-// with InitialVelocity's wind_rmin and fallback. Other user faces use primitive
-// diode outflow: copy the adjacent active state and clip inflowing normal
-// velocity.
+// Ghost cells on inflow faces (outer_x1 unless the inclination is +-90 degrees,
+// plus outer_x3 or inner_x3 for positive or negative inclination) hold the
+// initial wind at the ghost cell centers, with InitialVelocity's wind_rmin and
+// fallback. Other user faces use primitive diode outflow: copy the adjacent
+// active state and clip inflowing normal velocity.
 //
 // Sweep each direction, including transverse ghosts, to fill faces, edges, and
 // corners. Recover primitives on source planes, then convert user ghosts at

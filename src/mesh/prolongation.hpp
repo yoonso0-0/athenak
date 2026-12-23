@@ -41,18 +41,21 @@ void ProlongCC(const int m, const int v, const int k, const int j, const int i,
     dvar3 = 0.125*(SIGN(dl) + SIGN(dr))*fmin(fabs(dl), fabs(dr));
   }
 
-  // interpolate to the finer grid
-  a(m,v,fk,fj,fi  ) = ca(m,v,k,j,i) - dvar1 - dvar2 - dvar3;
-  a(m,v,fk,fj,fi+1) = ca(m,v,k,j,i) + dvar1 - dvar2 - dvar3;
+  // interpolate to the finer grid. The x1 and x2 offsets are added together first, so
+  // that a rotation by 90 degrees about x3 maps every fine value onto itself exactly
+  // (see coordinates/symmetric_sums.hpp).
+  const Real &cc = ca(m,v,k,j,i);
+  a(m,v,fk,fj,fi  ) = cc + ((-dvar1 - dvar2) - dvar3);
+  a(m,v,fk,fj,fi+1) = cc + (( dvar1 - dvar2) - dvar3);
   if (multi_d) {
-    a(m,v,fk,fj+1,fi  ) = ca(m,v,k,j,i) - dvar1 + dvar2 - dvar3;
-    a(m,v,fk,fj+1,fi+1) = ca(m,v,k,j,i) + dvar1 + dvar2 - dvar3;
+    a(m,v,fk,fj+1,fi  ) = cc + ((-dvar1 + dvar2) - dvar3);
+    a(m,v,fk,fj+1,fi+1) = cc + (( dvar1 + dvar2) - dvar3);
   }
   if (three_d) {
-    a(m,v,fk+1,fj  ,fi  ) = ca(m,v,k,j,i) - dvar1 - dvar2 + dvar3;
-    a(m,v,fk+1,fj  ,fi+1) = ca(m,v,k,j,i) + dvar1 - dvar2 + dvar3;
-    a(m,v,fk+1,fj+1,fi  ) = ca(m,v,k,j,i) - dvar1 + dvar2 + dvar3;
-    a(m,v,fk+1,fj+1,fi+1) = ca(m,v,k,j,i) + dvar1 + dvar2 + dvar3;
+    a(m,v,fk+1,fj  ,fi  ) = cc + ((-dvar1 - dvar2) + dvar3);
+    a(m,v,fk+1,fj  ,fi+1) = cc + (( dvar1 - dvar2) + dvar3);
+    a(m,v,fk+1,fj+1,fi  ) = cc + ((-dvar1 + dvar2) + dvar3);
+    a(m,v,fk+1,fj+1,fi+1) = cc + (( dvar1 + dvar2) + dvar3);
   }
   return;
 }

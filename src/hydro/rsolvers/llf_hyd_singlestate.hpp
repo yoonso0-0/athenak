@@ -176,58 +176,43 @@ void SingleStateLLF_GRHyd(const HydPrim1D wl, const HydPrim1D wr,
   Real glower[4][4], gupper[4][4];
   ComputeMetricAndInverse(x1v,x2v,x3v,coord.is_minkowski, coord.bh_spin, glower, gupper);
 
-  // Calculate 4-velocity in left state (contravariant compt)
-  Real q = glower[ivx][ivx] * SQR(wl_ivx) + glower[ivy][ivy] * SQR(wl_ivy) +
-           glower[ivz][ivz] * SQR(wl_ivz) + 2.0*glower[ivx][ivy] * wl_ivx * wl_ivy +
-       2.0*glower[ivx][ivz] * wl_ivx * wl_ivz + 2.0*glower[ivy][ivz] * wl_ivy * wl_ivz;
+  // Contractions use the absolute indices x, y, z rather than the face-relative
+  // ivx, ivy, ivz, and are summed in the order of symmetric_sums.hpp, so that a
+  // rotation by 90 degrees about z maps the x- and y-fluxes onto each other exactly.
+  Real vl[4], vr[4];
+  vl[ivx] = wl_ivx; vl[ivy] = wl_ivy; vl[ivz] = wl_ivz;
+  vr[ivx] = wr_ivx; vr[ivy] = wr_ivy; vr[ivz] = wr_ivz;
 
+  // Calculate 4-velocity in left state (contravariant compt)
+  Real q = SpatialNormSq(glower, vl[IVX], vl[IVY], vl[IVZ]);
   Real alpha = std::sqrt(-1.0/gupper[0][0]);
   Real gamma = sqrt(1.0 + q);
   Real uul[4];
   uul[0] = gamma / alpha;
-  uul[ivx] = wl_ivx - alpha * gamma * gupper[0][ivx];
-  uul[ivy] = wl_ivy - alpha * gamma * gupper[0][ivy];
-  uul[ivz] = wl_ivz - alpha * gamma * gupper[0][ivz];
+  for (int n = 1; n < 4; ++n) {
+    uul[n] = vl[n] - alpha * gamma * gupper[0][n];
+  }
 
-  // lower vector indices on left state (covariant compt)
+  // lower vector indices (covariant compt)
   Real ull[4];
-  ull[0]   = glower[0][0]  *uul[0]   + glower[0][ivx]*uul[ivx] +
-             glower[0][ivy]*uul[ivy] + glower[0][ivz]*uul[ivz];
-
-  ull[ivx] = glower[ivx][0]  *uul[0]   + glower[ivx][ivx]*uul[ivx] +
-             glower[ivx][ivy]*uul[ivy] + glower[ivx][ivz]*uul[ivz];
-
-  ull[ivy] = glower[ivy][0]  *uul[0]   + glower[ivy][ivx]*uul[ivx] +
-             glower[ivy][ivy]*uul[ivy] + glower[ivy][ivz]*uul[ivz];
-
-  ull[ivz] = glower[ivz][0]  *uul[0]   + glower[ivz][ivx]*uul[ivx] +
-             glower[ivz][ivy]*uul[ivy] + glower[ivz][ivz]*uul[ivz];
+  for (int n = 0; n < 4; ++n) {
+    ull[n] = LowerIndex(glower, uul, n);
+  }
 
   // Calculate 4-velocity in right state (contravariant compt)
-  q = glower[ivx][ivx] * SQR(wr_ivx) + glower[ivy][ivy] * SQR(wr_ivy) +
-      glower[ivz][ivz] * SQR(wr_ivz) + 2.0*glower[ivx][ivy] * wr_ivx * wr_ivy +
-      2.0*glower[ivx][ivz] * wr_ivx * wr_ivz + 2.0*glower[ivy][ivz] * wr_ivy * wr_ivz;
-
+  q = SpatialNormSq(glower, vr[IVX], vr[IVY], vr[IVZ]);
   gamma = sqrt(1.0 + q);
   Real uur[4];
   uur[0] = gamma / alpha;
-  uur[ivx] = wr_ivx - alpha * gamma * gupper[0][ivx];
-  uur[ivy] = wr_ivy - alpha * gamma * gupper[0][ivy];
-  uur[ivz] = wr_ivz - alpha * gamma * gupper[0][ivz];
+  for (int n = 1; n < 4; ++n) {
+    uur[n] = vr[n] - alpha * gamma * gupper[0][n];
+  }
 
-  // lower vector indices on right state (covariant compt)
+  // lower vector indices (covariant compt)
   Real ulr[4];
-  ulr[0]   = glower[0][0]  *uur[0]   + glower[0][ivx]*uur[ivx] +
-             glower[0][ivy]*uur[ivy] + glower[0][ivz]*uur[ivz];
-
-  ulr[ivx] = glower[ivx][0]  *uur[0]   + glower[ivx][ivx]*uur[ivx] +
-             glower[ivx][ivy]*uur[ivy] + glower[ivx][ivz]*uur[ivz];
-
-  ulr[ivy] = glower[ivy][0]  *uur[0]   + glower[ivy][ivx]*uur[ivx] +
-             glower[ivy][ivy]*uur[ivy] + glower[ivy][ivz]*uur[ivz];
-
-  ulr[ivz] = glower[ivz][0]  *uur[0]   + glower[ivz][ivx]*uur[ivx] +
-             glower[ivz][ivy]*uur[ivy] + glower[ivz][ivz]*uur[ivz];
+  for (int n = 0; n < 4; ++n) {
+    ulr[n] = LowerIndex(glower, uur, n);
+  }
 
   // Calculate wavespeeds in left state
   Real lp_l, lm_l;

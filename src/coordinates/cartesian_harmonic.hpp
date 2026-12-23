@@ -129,6 +129,7 @@
 
 #include "athena.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/symmetric_sums.hpp"
 
 // Uses cartesian_ks::Radius, defined in cartesian_ks.hpp before it includes
 // this file.
@@ -508,13 +509,17 @@ KOKKOS_INLINE_FUNCTION void LowerMetric(const T &x_H, const T &y_H,
     g[j_H + 1][0] = g[0][j_H + 1];
   }
   //   g_IJ = -(dt_KS/dR)^2 (d_I R) (d_J R) + delta_ij Lambda^i_I Lambda^j_J + 2H l_I l_J
+  // The two factors that carry I and J are multiplied first and the x and y terms of the
+  // sum over i are added first, so that a rotation by 90 degrees about z maps each
+  // component (and, for T = Dual, its gradient) onto its image bitwise (see
+  // symmetric_sums.hpp).
   for (int i_H = 0; i_H < 3; ++i_H) {
     for (int j_H = i_H; j_H < 3; ++j_H) {
       T g_IJ = jacobian[0][i_H] * jacobian[0][j_H] +
                jacobian[1][i_H] * jacobian[1][j_H] +
                jacobian[2][i_H] * jacobian[2][j_H];
-      g_IJ = g_IJ - SQR(dtKS_dR) * dR_dx_H[i_H] * dR_dx_H[j_H] +
-             2.0 * h_ks * l_H[i_H] * l_H[j_H];
+      g_IJ = g_IJ - SQR(dtKS_dR) * (dR_dx_H[i_H] * dR_dx_H[j_H]) +
+             2.0 * h_ks * (l_H[i_H] * l_H[j_H]);
       g[i_H + 1][j_H + 1] = g_IJ;
       g[j_H + 1][i_H + 1] = g_IJ;
     }
@@ -536,10 +541,10 @@ KOKKOS_INLINE_FUNCTION void LowerMetric(const T &x_H, const T &y_H,
 
 KOKKOS_INLINE_FUNCTION
 void InvertMetric(const Real glower[][4], Real gupper[][4]) {
-  // inverse spatial metric gamma^ij
-  const Real det_gamma =
-      adm::SpatialDet(glower[1][1], glower[1][2], glower[1][3], glower[2][2],
-                      glower[2][3], glower[3][3]);
+  // inverse spatial metric gamma^ij. SpatialMetricDet() keeps the rotation symmetry
+  // about z bitwise, as do the sums below, which add the x and y terms first (see
+  // symmetric_sums.hpp).
+  const Real det_gamma = SpatialMetricDet(glower);
   Real gamma_uu[3][3];
   adm::SpatialInv(1.0 / det_gamma, glower[1][1], glower[1][2], glower[1][3],
                   glower[2][2], glower[2][3], glower[3][3], &gamma_uu[0][0],

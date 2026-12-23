@@ -202,70 +202,36 @@ void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &e
     const Real &uu3  = prim(m,IVZ,k,j,i);
     Real pgas = eos.IdealGasPressure(prim(m,IEN,k,j,i));
 
-    // Calculate 4-velocity (exploiting symmetry of metric)
-    Real uu_sq = glower[1][1]*uu1*uu1 +2.0*glower[1][2]*uu1*uu2 +2.0*glower[1][3]*uu1*uu3
-               + glower[2][2]*uu2*uu2 +2.0*glower[2][3]*uu2*uu3
-               + glower[3][3]*uu3*uu3;
+    // Calculate 4-velocity. Sums and products are ordered so that a rotation by 90
+    // degrees about z maps them onto themselves (see symmetric_sums.hpp).
+    Real uu_sq = SpatialNormSq(glower, uu1, uu2, uu3);
     Real alpha = sqrt(-1.0/gupper[0][0]);
     Real gamma = sqrt(1.0 + uu_sq);
-    Real u0 = gamma / alpha;
-    Real u1 = uu1 - alpha * gamma * gupper[0][1];
-    Real u2 = uu2 - alpha * gamma * gupper[0][2];
-    Real u3 = uu3 - alpha * gamma * gupper[0][3];
+    Real uu[4];
+    uu[0] = gamma / alpha;
+    uu[1] = uu1 - alpha * gamma * gupper[0][1];
+    uu[2] = uu2 - alpha * gamma * gupper[0][2];
+    uu[3] = uu3 - alpha * gamma * gupper[0][3];
 
     // Calculate stress-energy tensor
     Real wtot = rho + gamma_prime * pgas;
     Real ptot = pgas;
     Real tt[4][4];
-    tt[0][0] = wtot * u0 * u0 + ptot * gupper[0][0];
-    tt[0][1] = wtot * u0 * u1 + ptot * gupper[0][1];
-    tt[0][2] = wtot * u0 * u2 + ptot * gupper[0][2];
-    tt[0][3] = wtot * u0 * u3 + ptot * gupper[0][3];
-    tt[1][1] = wtot * u1 * u1 + ptot * gupper[1][1];
-    tt[1][2] = wtot * u1 * u2 + ptot * gupper[1][2];
-    tt[1][3] = wtot * u1 * u3 + ptot * gupper[1][3];
-    tt[2][2] = wtot * u2 * u2 + ptot * gupper[2][2];
-    tt[2][3] = wtot * u2 * u3 + ptot * gupper[2][3];
-    tt[3][3] = wtot * u3 * u3 + ptot * gupper[3][3];
+    for (int a = 0; a < 4; ++a) {
+      for (int b = a; b < 4; ++b) {
+        tt[a][b] = wtot * (uu[a] * uu[b]) + ptot * gupper[a][b];
+        tt[b][a] = tt[a][b];
+      }
+    }
 
     // compute derivatives of metric.
     Real dg_dx1[4][4], dg_dx2[4][4], dg_dx3[4][4];
     ComputeMetricDerivatives(x1v, x2v, x3v, flat, spin, dg_dx1, dg_dx2, dg_dx3);
 
     // Calculate source terms, exploiting symmetries
-    Real s_1 = 0.0, s_2 = 0.0, s_3 = 0.0;
-    s_1 += 0.5*dg_dx1[0][0] * tt[0][0];
-    s_1 +=     dg_dx1[0][1] * tt[0][1];
-    s_1 +=     dg_dx1[0][2] * tt[0][2];
-    s_1 +=     dg_dx1[0][3] * tt[0][3];
-    s_1 += 0.5*dg_dx1[1][1] * tt[1][1];
-    s_1 +=     dg_dx1[1][2] * tt[1][2];
-    s_1 +=     dg_dx1[1][3] * tt[1][3];
-    s_1 += 0.5*dg_dx1[2][2] * tt[2][2];
-    s_1 +=     dg_dx1[2][3] * tt[2][3];
-    s_1 += 0.5*dg_dx1[3][3] * tt[3][3];
-
-    s_2 += 0.5*dg_dx2[0][0] * tt[0][0];
-    s_2 +=     dg_dx2[0][1] * tt[0][1];
-    s_2 +=     dg_dx2[0][2] * tt[0][2];
-    s_2 +=     dg_dx2[0][3] * tt[0][3];
-    s_2 += 0.5*dg_dx2[1][1] * tt[1][1];
-    s_2 +=     dg_dx2[1][2] * tt[1][2];
-    s_2 +=     dg_dx2[1][3] * tt[1][3];
-    s_2 += 0.5*dg_dx2[2][2] * tt[2][2];
-    s_2 +=     dg_dx2[2][3] * tt[2][3];
-    s_2 += 0.5*dg_dx2[3][3] * tt[3][3];
-
-    s_3 += 0.5*dg_dx3[0][0] * tt[0][0];
-    s_3 +=     dg_dx3[0][1] * tt[0][1];
-    s_3 +=     dg_dx3[0][2] * tt[0][2];
-    s_3 +=     dg_dx3[0][3] * tt[0][3];
-    s_3 += 0.5*dg_dx3[1][1] * tt[1][1];
-    s_3 +=     dg_dx3[1][2] * tt[1][2];
-    s_3 +=     dg_dx3[1][3] * tt[1][3];
-    s_3 += 0.5*dg_dx3[2][2] * tt[2][2];
-    s_3 +=     dg_dx3[2][3] * tt[2][3];
-    s_3 += 0.5*dg_dx3[3][3] * tt[3][3];
+    Real s_1 = GeodesicSource(dg_dx1, tt);
+    Real s_2 = GeodesicSource(dg_dx2, tt);
+    Real s_3 = GeodesicSource(dg_dx3, tt);
 
     // Add source terms to conserved quantities
     cons(m,IM1,k,j,i) += dt * (sqrt_mg*s_1);

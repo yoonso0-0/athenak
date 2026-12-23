@@ -11,6 +11,8 @@
 //! with an ideal gas EOS. Versions for both non-relativistic and relativistic fluids are
 //! provided.
 
+#include "coordinates/symmetric_sums.hpp"
+
 //----------------------------------------------------------------------------------------
 //! \fn void SingleC2P_IdealHyd()
 //! \brief Converts single state of conserved variables into primitive variables for
@@ -261,8 +263,9 @@ void TransformToSRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
   // We are evolving T^t_t, but the SR C2P algorithm is only consistent with
   // alpha^2 T^{tt}.  Therefore compute T^{tt} = g^0\mu T^t_\mu
   // We are also evolving T^t_t + D as conserved variable, so must convert to E
+  // (spatial terms summed in the order of symmetric_sums.hpp)
   u_sr.e = gupper[0][0]*(u.e - u.d) +
-           gupper[0][1]*u.mx + gupper[0][2]*u.my + gupper[0][3]*u.mz;
+           SpatialSum(gupper[0][1]*u.mx, gupper[0][2]*u.my, gupper[0][3]*u.mz);
 
   // This is only true if sqrt{-g}=1!
   u_sr.e *= (-1./gupper[0][0]);  // Multiply by alpha^2
@@ -307,22 +310,23 @@ void TransformToSRHyd(const HydCons1D &u, Real glower[][4], Real gupper[][4],
 KOKKOS_INLINE_FUNCTION
 void SingleP2C_IdealGRHyd(const Real glower[][4], const Real gupper[][4],
                           const HydPrim1D &w, const Real &gam, HydCons1D &u) {
-  // Calculate 4-velocity (exploiting symmetry of metric)
-  Real q = glower[1][1]*w.vx*w.vx +2.0*glower[1][2]*w.vx*w.vy +2.0*glower[1][3]*w.vx*w.vz
-         + glower[2][2]*w.vy*w.vy +2.0*glower[2][3]*w.vy*w.vz
-         + glower[3][3]*w.vz*w.vz;
+  // Calculate 4-velocity. Sums and products are ordered so that a rotation by 90
+  // degrees about z maps them onto themselves (see symmetric_sums.hpp).
+  Real q = SpatialNormSq(glower, w.vx, w.vy, w.vz);
   Real alpha = sqrt(-1.0/gupper[0][0]);
   Real gamma = sqrt(1.0 + q);
-  Real u0 = gamma / alpha;
-  Real u1 = w.vx - alpha * gamma * gupper[0][1];
-  Real u2 = w.vy - alpha * gamma * gupper[0][2];
-  Real u3 = w.vz - alpha * gamma * gupper[0][3];
+  Real uu[4];
+  uu[0] = gamma / alpha;
+  uu[1] = w.vx - alpha * gamma * gupper[0][1];
+  uu[2] = w.vy - alpha * gamma * gupper[0][2];
+  uu[3] = w.vz - alpha * gamma * gupper[0][3];
+  Real u0 = uu[0];
 
   // lower vector indices
-  Real u_0 = glower[0][0]*u0 + glower[0][1]*u1 + glower[0][2]*u2 + glower[0][3]*u3;
-  Real u_1 = glower[1][0]*u0 + glower[1][1]*u1 + glower[1][2]*u2 + glower[1][3]*u3;
-  Real u_2 = glower[2][0]*u0 + glower[2][1]*u1 + glower[2][2]*u2 + glower[2][3]*u3;
-  Real u_3 = glower[3][0]*u0 + glower[3][1]*u1 + glower[3][2]*u2 + glower[3][3]*u3;
+  Real u_0 = LowerIndex(glower, uu, 0);
+  Real u_1 = LowerIndex(glower, uu, 1);
+  Real u_2 = LowerIndex(glower, uu, 2);
+  Real u_3 = LowerIndex(glower, uu, 3);
   Real wgas_u0 = (w.d + gam * w.e) * u0;
 
   // set conserved quantities
