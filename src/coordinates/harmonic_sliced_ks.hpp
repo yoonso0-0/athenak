@@ -76,6 +76,7 @@
 #include <math.h>
 
 #include "athena.hpp"
+#include "coordinates/symmetric_sums.hpp"
 
 // Uses namespaces cartesian_ks and cartesian_harmonic, defined or included in
 // cartesian_ks.hpp before it includes this file.
@@ -176,7 +177,7 @@ bool KSTimeDerivatives(const Real x_ks[3], const Real a, Real dtKS_dx[3],
 //!
 //! Variables and the symbols they hold:
 //!   dtKS_dx[i]    q_i
-//!   gupper_0i     g^0i (new value, before it is stored)
+//!   gupper_0i[i]  g^0i (new value, before it is stored)
 
 KOKKOS_INLINE_FUNCTION
 void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
@@ -191,11 +192,13 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
 
   // lower metric. g_ij uses gKS_ti, so the spatial block is updated first:
   //   g_ij = gKS_ij + q_i gKS_tj + q_j gKS_ti + q_i q_j gKS_tt
+  // The terms are grouped so that the expression is bitwise symmetric in i and j, as
+  // the rotation symmetry about z requires (see symmetric_sums.hpp).
   for (int i = 0; i < 3; ++i) {
     for (int j = i; j < 3; ++j) {
-      glower[i + 1][j + 1] += dtKS_dx[i] * glower[0][j + 1] +
-                              dtKS_dx[j] * glower[0][i + 1] +
-                              dtKS_dx[i] * dtKS_dx[j] * glower[0][0];
+      glower[i + 1][j + 1] += (dtKS_dx[i] * glower[0][j + 1] +
+                               dtKS_dx[j] * glower[0][i + 1]) +
+                              (dtKS_dx[i] * dtKS_dx[j]) * glower[0][0];
       glower[j + 1][i + 1] = glower[i + 1][j + 1];
     }
   }
@@ -205,18 +208,23 @@ void ComputeMetricAndInverse(Real x, Real y, Real z, bool minkowski, Real a,
     glower[i + 1][0] = glower[0][i + 1];
   }
 
-  // upper metric (g^ij = gKS^ij unchanged). The contribution of q_i to g^00
-  // uses gKS^ti, so it is added before gupper[0][i+1] is overwritten:
+  // upper metric (g^ij = gKS^ij unchanged). g^00 uses gKS^ti, so it is formed
+  // before gupper[0][i+1] is overwritten:
   //   g^0i = gKS^ti - q_j gKS^ji
   //   g^00 = gKS^tt - q_i (gKS^ti + g^0i)
+  // Sums over spatial indices add the x and y terms first (see symmetric_sums.hpp).
+  Real gupper_0i[3];
   for (int i = 0; i < 3; ++i) {
-    Real gupper_0i = gupper[0][i + 1];
-    for (int j = 0; j < 3; ++j) {
-      gupper_0i -= dtKS_dx[j] * gupper[j + 1][i + 1];
-    }
-    gupper[0][0] -= dtKS_dx[i] * (gupper[0][i + 1] + gupper_0i);
-    gupper[0][i + 1] = gupper_0i;
-    gupper[i + 1][0] = gupper_0i;
+    gupper_0i[i] = gupper[0][i + 1] - SpatialSum(dtKS_dx[0] * gupper[1][i + 1],
+                                                 dtKS_dx[1] * gupper[2][i + 1],
+                                                 dtKS_dx[2] * gupper[3][i + 1]);
+  }
+  gupper[0][0] -= SpatialSum(dtKS_dx[0] * (gupper[0][1] + gupper_0i[0]),
+                             dtKS_dx[1] * (gupper[0][2] + gupper_0i[1]),
+                             dtKS_dx[2] * (gupper[0][3] + gupper_0i[2]));
+  for (int i = 0; i < 3; ++i) {
+    gupper[0][i + 1] = gupper_0i[i];
+    gupper[i + 1][0] = gupper_0i[i];
   }
   return;
 }
@@ -263,13 +271,14 @@ void ComputeMetricDerivatives(Real x, Real y, Real z, bool minkowski, Real a,
   Real(*dg_dx[3])[4] = {dg_dx1, dg_dx2, dg_dx3};
   for (int k = 0; k < 3; ++k) {
     auto dg = dg_dx[k];
-    // d_k g_ij uses d_k gKS_ti, so the spatial block is updated first
+    // d_k g_ij uses d_k gKS_ti, so the spatial block is updated first. The terms
+    // are grouped so that the expression is bitwise symmetric in i and j.
     for (int i = 0; i < 3; ++i) {
       for (int j = i; j < 3; ++j) {
         dg[i + 1][j + 1] +=
-            dtKS_dx[i] * dg[0][j + 1] + dtKS_dx[j] * dg[0][i + 1] +
-            dtKS_dx[i] * dtKS_dx[j] * dg[0][0] +
-            d2tKS_dx2[k][i] * glower_0i[j] + d2tKS_dx2[k][j] * glower_0i[i];
+            ((dtKS_dx[i] * dg[0][j + 1] + dtKS_dx[j] * dg[0][i + 1]) +
+             (dtKS_dx[i] * dtKS_dx[j]) * dg[0][0]) +
+            (d2tKS_dx2[k][i] * glower_0i[j] + d2tKS_dx2[k][j] * glower_0i[i]);
         dg[j + 1][i + 1] = dg[i + 1][j + 1];
       }
     }

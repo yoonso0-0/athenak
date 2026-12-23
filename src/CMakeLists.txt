@@ -234,14 +234,14 @@ if (NOT ${PROBLEM} STREQUAL "built_in_pgens")
   )
 endif()
 
-# no FP contraction (FMA) in the hydro reconstruction + Riemann solver TUs, so that the
-# y-sweep L<->R swap stays bit-exactly mirror symmetric
+# no FP contraction (FMA) anywhere. FMA rounds a product differently depending on which
+# operand of the sum it occupies, so it would break the bit-exact mirror symmetry of the
+# L<->R swap in the Riemann solvers, and the bit-exact symmetry under 90-degree rotations
+# about z that the ordered sums of coordinates/symmetric_sums.hpp provide
 if (Kokkos_ENABLE_CUDA)
-  set_source_files_properties(hydro/hydro_fluxes.cpp hydro/hydro_fofc.cpp
-    PROPERTIES COMPILE_OPTIONS "--fmad=false;-Xcompiler;-ffp-contract=off")
+  target_compile_options(athena PRIVATE "--fmad=false;-Xcompiler;-ffp-contract=off")
 else()
-  set_source_files_properties(hydro/hydro_fluxes.cpp hydro/hydro_fofc.cpp
-    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  target_compile_options(athena PRIVATE "-ffp-contract=off")
 endif()
 
 # enable include of header files with /src/ as root of path
