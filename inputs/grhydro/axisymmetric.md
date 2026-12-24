@@ -51,16 +51,46 @@ the face radii and the radial pressure source. Restriction and flux
 correction use annular weights. See [Kellermann et al. (2008)](https://doi.org/10.1088/0264-9381/25/22/225007).
 
 The standard hydro history integrates over rings. Its `2-mom` is integrated
-radial momentum. The BHL user histories instead report full 3D Cartesian
-integrals. Each sphere node is rotated into the meridian for interpolation
-with its original solid angle. Transverse vector integrals and angular
-momentum flux vanish by symmetry. No extra symmetry factor is needed.
+radial momentum. The BHL user histories report full 3D Cartesian integrals.
+Transverse vector integrals and angular momentum flux vanish by symmetry.
 `flux0` measures horizon fluxes. `gr-2` in the example gives the integrated
 gravitational source on the gas from the horizon to $16M$. This is one term
 in the axial momentum budget. The surface momentum flux and the change in
 gas momentum are recorded separately.
 
+### Surface histories
+
+For each flux radius, `MeridionalGrid` divides the half-circle from $+x_1$ to
+$-x_1$ into $N$ equal polar-angle bins. With $\Delta\theta=\pi/N$, node
+$i=0,\ldots,N-1$ lies at $\theta_i=(i+1/2)\Delta\theta$. Its position and
+solid angle are
+
+$$
+(x_1,R)=r_{\rm mesh}(\cos\theta_i,\sin\theta_i),\qquad
+\Delta\Omega_i=4\pi\sin\theta_i\sin(\Delta\theta/2).
+$$
+
+The weight integrates the full ring between the bin edges, so
+$\sum_i\Delta\Omega_i=4\pi$. The flux measure is $r_{\rm BL}^2\Delta\Omega_i$
+in all three charts. No additional symmetry factor is needed.
+
+Set `<problem>/flux_ntheta` to the number of bins (at least 2). The example
+uses 128. Older inputs without this parameter use `16 * flux_nlev`, with
+`flux_nlev` defaulting to 5. The history header reports the actual count
+as `nangles`. Use `flux_ninterp` to set the interpolation stencil width in
+each mesh direction. The example uses bilinear interpolation. For a feature
+of width $\ell$ along a surface, check that the arc spacing
+$\pi r_{\rm mesh}/N$ resolves it and repeat at larger $N$.
+
 ## Reproducing the checks
+
+Run the surface tests from the `gr_bhl` build created above. They check
+an initial density step at the horizon using 17 and 32 bins, then compare
+the evolved horizon fluxes at 128 and 512 bins.
+
+```sh
+(cd build-axis && python3 -m pytest -q ../tst/test_suite/gr/test_gr_bhl_axisymmetric.py)
+```
 
 The uniform flow, radial shock and [Michel (1972)](https://inspirehep.net/literature/2731893)
 accretion tests use the built-in problem generators. Run the following from
@@ -134,20 +164,28 @@ the first row is about 1e-4 to 1e-3. Conservation is unaffected, and the
 first row carries little volume in integrated diagnostics. A BHL wake lies on
 the axis, so check resolution before interpreting profiles there.
 
-The Kerr–Schild BHL comparison at $t=8M$ used identical wind parameters
-and flux quadrature. The finer runs doubled the cell counts per active direction
+The Kerr–Schild BHL comparison at $t=8M$ used identical wind parameters.
+The finer runs doubled the cell counts per active direction
 on the root mesh and within each block at fixed refinement depth.
 The finer 3D reference used [quadrant symmetry](gr_bhl_quadrant.athinput)
 with 64 × 32 × 32 root cells and 16³ blocks. For the finer slice use
-64 × 32 root cells and 16 × 16 blocks. Set `flux_nlev=10` and
-`flux_ninterp=2` in both runs. The volume terms cover $2M<r_{\rm BL}<16M$.
+64 × 32 root cells and 16 × 16 blocks. Set `flux_ntheta=128` on the slice,
+`flux_nlev=10` in 3D and `flux_ninterp=2` in both runs. The volume terms
+cover $2M<r_{\rm BL}<16M$.
 
 | Quantity | Slice, 0.25M | Full 3D, 0.25M | Slice, 0.125M | 3D quadrant, 0.125M |
 |---|---:|---:|---:|---:|
-| Horizon mass flux | 55.0900264384 | 54.9490483534 | 55.2946172239 | 55.1725401350 |
-| Horizon axial momentum flux | 18.0272894077 | 18.0128946742 | 18.1902707511 | 18.1541093962 |
+| Horizon mass flux | 55.0918439780 | 54.9490483534 | 55.3004174335 | 55.1725401350 |
+| Horizon axial momentum flux | 18.0275182325 | 18.0128946742 | 18.1926886931 | 18.1541093962 |
 | Axial gravitational source | -26.3634274587 | -26.5354630588 | -26.4245128671 | -26.4632084020 |
 | Change in gas axial momentum | -12.5363840569 | -14.3197097153 | -15.0915420355 | -15.6664824878 |
+
+To isolate angular resolution, we repeated the slice runs with 2,048 bins.
+At $t=8M$, the 128-bin horizon mass, energy and axial momentum fluxes
+differed by less than 0.0018% from the denser quadrature in all three charts
+at $0.25M$ and in Kerr–Schild at $0.125M$. Across the five surfaces, the
+largest relative difference was 0.0742% for the axial momentum flux at
+$16M$ on the finer Kerr–Schild mesh.
 
 The change in gas momentum is the least well matched of these diagnostics.
 Its relative difference decreases from 12.453644% to 3.669876%. These checks do

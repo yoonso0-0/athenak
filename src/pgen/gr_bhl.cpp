@@ -23,6 +23,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "athena.hpp"
@@ -33,6 +34,7 @@
 #include "coordinates/symmetric_sums.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
+#include "geodesic-grid/meridional_grid.hpp"
 #include "geodesic-grid/spherical_grid.hpp"
 #include "globals.hpp"
 #include "hydro/hydro.hpp"
@@ -311,6 +313,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   // Register one history tag per flux surface or integration volume.
   spherical_grids.clear();
+  meridional_grids.clear();
   user_hist_tags.clear();
   bhl.volume_radii.clear();
   if (user_hist) {
@@ -324,6 +327,16 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         (ninterp != -1 &&
          (ninterp < 1 || ninterp > 2 * pmy_mesh_->mb_indcs.ng + 1))) {
       Fatal("Require flux_nlev >= 1 and flux_ninterp=-1 or 1..2*nghost+1.");
+    }
+    int ntheta = 0;
+    if (cylindrical) {
+      // Older slice inputs specified only the geodesic level. Keep their
+      // angular resolution increasing linearly with that level.
+      if (nlev > std::numeric_limits<int>::max() / 16)
+        Fatal("flux_nlev is too large to derive flux_ntheta.");
+      ntheta = pin->GetOrAddInteger("problem", "flux_ntheta", 16 * nlev);
+      if (ntheta < 2)
+        Fatal("Require flux_ntheta >= 2 for axisymmetric fluxes.");
     }
     const std::string flux_list =
         pin->GetOrAddString("problem", "flux_radii", "12, 24");
@@ -370,10 +383,15 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         Fatal("flux_radii must not duplicate a surface, including the horizon "
               "(flux0).");
       }
-      spherical_grids.push_back(
-          std::make_unique<SphericalGrid>(pmbp, nlev, r_spheroidal, ninterp));
-      if (bhl.symmetry_factor > 1)
-        spherical_grids.back()->FoldInterpolationCoordinates(bhl.fold);
+      if (cylindrical) {
+        meridional_grids.push_back(
+            std::make_unique<MeridionalGrid>(pmbp, ntheta, r_spheroidal, ninterp));
+      } else {
+        spherical_grids.push_back(
+            std::make_unique<SphericalGrid>(pmbp, nlev, r_spheroidal, ninterp));
+        if (bhl.symmetry_factor > 1)
+          spherical_grids.back()->FoldInterpolationCoordinates(bhl.fold);
+      }
       user_hist_tags.push_back("flux" + std::to_string(n));
     }
 
@@ -738,12 +756,12 @@ void PushToHarmonicCoords(const Real x_KS[3], const Real r_BL, const Real spin,
 //   PdotH_I = int T^r_i Lambda^i_I dW, along the harmonic translations
 //     Lambda^i_I = dx^i/dX^I (SpatialJacobianAtKS).
 //
-// Angular sampling: flux_nlev (default 5); interpolation: flux_ninterp (default
-// 2*nghost).
-void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
+// Angular sampling: flux_ntheta ring nodes in axisymmetry, flux_nlev in 3D.
+// Spatial interpolation uses flux_ninterp points per active dimension.
+template <typename Grid>
+void SurfaceHistory(HistoryData *pdata, Mesh *pm, Grid &grid) {
   auto *phydro = pm->pmb_pack->phydro;
-  const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
-  auto &grid = *pm->pgen->spherical_grids[pdata->user_index];
+  constexpr bool cylindrical = std::is_same_v<Grid, MeridionalGrid>;
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = phydro->peos->eos_data.gamma;
   pdata->nhist = kSurfaceColumns;
@@ -762,33 +780,33 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
 
   // Angles owned by another rank interpolate to zero and add nothing here;
   // the history writer sums the ranks.
-  grid.InterpolateToSphere(phydro->nhydro, phydro->w0);
+  if constexpr (cylindrical)
+    grid.InterpolateToArc(phydro->nhydro, phydro->w0);
+  else
+    grid.InterpolateToSphere(phydro->nhydro, phydro->w0);
   for (int n = 0; n < grid.nangles; ++n) {
     const Real rho = grid.interp_vals.h_view(n, IDN);
     const Real eint = grid.interp_vals.h_view(n, IEN);
 
-    // Position of this point on the sphere, in mesh coordinates:
-    //   x + i y = (r_spheroidal + i a) exp(i phi) sin(theta),
-    //   z = r_spheroidal cos(theta),
-    // where phi is the ingoing-Kerr angle. Compute it from the angles rather
-    // than reading grid.interp_coord: with mirror symmetry, a point outside the
-    // mesh is sampled at its mirror image, and interp_coord stores the image.
-    const Real theta = grid.polar_pos.h_view(n, 0);
-    const Real phi = grid.polar_pos.h_view(n, 1);
-    const Real cos_theta = cos(theta);
-
-    // Cartesian coordinate values ("mesh coordinates").
-    // - Equals x_KS without any flag or using HARMONIC_SLICED_KS
-    // - Equals x_H if using CARTESIAN_HARMONIC
-    Real x_cartesian[3] = {
-        (r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta),
-        (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta),
-        r_spheroidal * cos_theta};
-    // Evaluate scalar and axial fluxes at the rotated node. Transverse
-    // vector contributions cancel exactly in the azimuthal integral.
-    if (cylindrical) {
-      x_cartesian[1] = grid.interp_coord.h_view(n, 1);
+    // The meridian lies in x3 = 0. Its weights already integrate around x1.
+    Real x_cartesian[3];
+    Real cos_theta = 0.0;
+    Real dOmega;
+    if constexpr (cylindrical) {
+      x_cartesian[0] = grid.interp_coord(n, 0);
+      x_cartesian[1] = grid.interp_coord(n, 1);
       x_cartesian[2] = 0.0;
+      dOmega = grid.solid_angles(n);
+    } else {
+      dOmega = grid.solid_angles.h_view(n);
+      // Recover the original point from the ingoing-Kerr angles. In a
+      // reflected domain interp_coord may contain its mirror image.
+      const Real theta = grid.polar_pos.h_view(n, 0);
+      const Real phi = grid.polar_pos.h_view(n, 1);
+      cos_theta = cos(theta);
+      x_cartesian[0] = (r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta);
+      x_cartesian[1] = (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta);
+      x_cartesian[2] = r_spheroidal * cos_theta;
     }
 
     Real glower[4][4], gupper[4][4];
@@ -809,8 +827,7 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     }
     GetFourVelocity(glower, gupper, uu, u_upper, u_lower);
 
-    // The grid's solid angle already includes sin(theta).
-    const Real dOmega = grid.solid_angles.h_view(n);
+    // Both quadratures supply the full solid-angle measure.
     const Real sqrtdet_dOmega = (SQR(r_BL) + SQR(spin * cos_theta)) * dOmega;
 
     const Real enthalpy = rho + gamma * eint;
@@ -1098,11 +1115,15 @@ void BhlHistory(HistoryData *pdata, Mesh *pm) {
                 "Too many BHL flux history columns");
   for (int n = 0; n < NHISTORY_VARIABLES; ++n)
     pdata->hdata[n] = 0.0;
-  const int nflux = static_cast<int>(pm->pgen->spherical_grids.size());
-  if (pdata->user_index < nflux) {
-    SurfaceHistory(pdata, pm);
-  } else {
+  auto &arcs = pm->pgen->meridional_grids;
+  auto &spheres = pm->pgen->spherical_grids;
+  const int nflux = static_cast<int>(arcs.empty() ? spheres.size() : arcs.size());
+  if (pdata->user_index >= nflux) {
     VolumeHistory(pdata, pm, pdata->user_index - nflux);
+  } else if (!arcs.empty()) {
+    SurfaceHistory(pdata, pm, *arcs[pdata->user_index]);
+  } else {
+    SurfaceHistory(pdata, pm, *spheres[pdata->user_index]);
   }
 }
 } // namespace

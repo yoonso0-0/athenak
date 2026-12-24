@@ -72,6 +72,7 @@ add_executable(
 
         geodesic-grid/geodesic_grid.cpp
         geodesic-grid/spherical_grid.cpp
+        geodesic-grid/meridional_grid.cpp
         geodesic-grid/gauss_legendre.cpp
 
         gravity/gravity.cpp
