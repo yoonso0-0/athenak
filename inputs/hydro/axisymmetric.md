@@ -48,12 +48,19 @@ $$
 = RS + p\,e_{m_R}.
 $$
 
-Here $e_{m_R}$ selects radial momentum. For this component the update
-subtracts the cell pressure from each radial face flux before multiplying
-by its face radius. This accounts for the pressure source and preserves
-uniform pressure at the axis. The first-order flux correction predictor
-uses the same operation. The inner face at $R=0$ has zero area. Restriction
-and axial flux correction weight radial rows by annular volume and area.
+Here $e_{m_R}$ selects radial momentum. The pressure source requires a
+radial average $\int p\,dR/\Delta R$ ([Mignone 2014](https://doi.org/10.1016/j.jcp.2014.04.001),
+§4.2). Away from the axis we approximate this by the cell pressure $\bar p$.
+In the first ring we use $(2\bar p+p_{\rm axis})/3$. This follows by
+integrating $p(R)=p_{\rm axis}+aR^2$ with weights $R\,dR$ and $dR$.
+The reflected radial momentum flux estimates $p_{\rm axis}$, bounded below
+by zero. This captures the pressure rise as inflowing gas hits the axis.
+The face at $R=0$ still has zero area and transports no conserved quantity.
+
+Both the update and the first-order flux correction predictor subtract
+the source pressure from each radial momentum flux before multiplying
+by the face radius. This preserves uniform pressure. Restriction and
+axial flux correction weight radial rows by annular volume and area.
 
 Each cell contributes $2\pi R_c\,\Delta R\,\Delta x$ to volume integrals.
 The standard hydro history includes masked cells and records integrated
@@ -80,15 +87,21 @@ at `./athena`. Run the wind tunnel tests from the BHL build directory.
 (cd build-bhl && python3 -m pytest -q ../tst/test_suite/nr/test_nr_bhl_axisymmetric.py)
 ```
 
-The built-in tests check uniform flow, a closed radial shock with two levels
-of static refinement, and convergence to [Bondi (1952)](https://doi.org/10.1093/mnras/112.2.195).
+The built-in tests check uniform flow, reflected pressure in compression
+and expansion, and a closed radial shock with two levels of static refinement.
+The cylindrical [Noh (1987)](https://doi.org/10.1016/0021-9991(87)90074-X)
+test checks the first four rings directly. For unit initial density,
+$v_R=-1$, $\gamma=5/3$ and negligible upstream pressure, the shock travels
+at $1/3$ and leaves gas at rest with density 16 and pressure $16/3$.
+
+The convergence test uses [Bondi (1952)](https://doi.org/10.1093/mnras/112.2.195) accretion.
 At $t=0.1$ the volume-averaged absolute density errors at fixed mask radius
 were
 
 | Mesh | Ideal, $\gamma=4/3$ | Isothermal |
 | --- | ---: | ---: |
-| 32 × 16 | 0.0142704 | 0.0223505 |
-| 64 × 32 | 0.0060458 | 0.0086376 |
+| 32 × 16 | 0.0142749 | 0.0223505 |
+| 64 × 32 | 0.0060458 | 0.0086205 |
 | 128 × 64 | 0.0029489 | 0.0036587 |
 | 256 × 128 | 0.0010689 | 0.0010874 |
 

@@ -24,8 +24,8 @@ Real RingVolume(const RegionSize &s, Real radius) {
 }
 
 // The radial momentum equation has a +p/R source for zero swirl. Subtract
-// cell pressure from both face fluxes before weighting by radius. This
-// includes the source exactly and cancels constant pressure at the axis.
+// the radial mean pressure from both fluxes before weighting by radius
+// to cancel constant pressure. Use cell pressure away from the axis.
 // js is the first active row. Extend R with sign for FOFC ghosts.
 KOKKOS_INLINE_FUNCTION
 Real FluxDifference(const RegionSize &s, const EOS_Data &eos,
@@ -36,6 +36,14 @@ Real FluxDifference(const RegionSize &s, const EOS_Data &eos,
   if (n == IM2) {
     p = eos.is_ideal ? eos.IdealGasPressure(w(m,IEN,0,j,i))
                      : SQR(eos.iso_cs)*w(m,IDN,0,j,i);
+    if (s.x2min == 0.0 && (j == js || j == js-1)) {
+      // For p(R) = p_axis + a R^2 the first ring's volume mean is
+      // p_axis + a dx2^2/2, but the source needs p_axis + a dx2^2/3.
+      // The reflected momentum flux estimates p_axis even during impact.
+      // Some solvers give negative normal stress in a strong rarefaction.
+      const Real p_axis = fmax(0.0, flux(m,IM2,0,js,i));
+      p += (p_axis - p)/3.0;
+    }
   }
   const Real lower = flux(m,n,0,j,i) - p;
   const Real upper = flux(m,n,0,j+1,i) - p;

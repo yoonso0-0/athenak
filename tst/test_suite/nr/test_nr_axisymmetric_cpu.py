@@ -40,6 +40,41 @@ def test_radial_shock(tmp_path):
     np.testing.assert_allclose(hst[-1, columns], hst[0, columns], rtol=1.e-12)
 
 
+@pytest.mark.parametrize("solver", ["hllc", "hlle"])
+def test_cylindrical_noh(tmp_path, solver):
+    """Cold radial inflow shocks at the reflecting axis (Noh 1987)."""
+    run(tmp_path, UNIFORM, "mesh_refinement/refinement=none", "mesh/nx1=8",
+        "mesh/nx2=128", "meshblock/nx2=128", "hydro/gamma=1.6666666666666667",
+        "hydro/reconstruct=ppm4", f"hydro/rsolver={solver}", "problem/shock_dir=2",
+        "problem/ul=-1", "problem/ur=-1", "problem/pl=1.e-6", "problem/pr=1.e-6")
+    data = np.loadtxt(tmp_path / "tab/uniform.hydro_w.00001.tab")
+    assert np.isfinite(data).all()
+    radius, rho, vr, eint = data[:, [2, 3, 5, 7]].T
+    # For gamma=5/3 the strong shock moves at 1/3. Check the innermost
+    # rings separately since their volume vanishes quadratically with dx2.
+    assert radius[vr > -0.5].max() == pytest.approx(2./3., abs=8./128)
+    np.testing.assert_allclose(rho[:4], 16., rtol=0.15)
+    np.testing.assert_allclose(eint[:4]*(2./3.), 16./3., rtol=0.05)
+    assert np.max(np.abs(vr[:4])) < 0.02
+
+
+@pytest.mark.parametrize("vr", [-1., 1.])
+def test_axis_pressure(tmp_path, vr):
+    """One Euler step with known reflected LLF stress, including expansion."""
+    dt, dr, p = 0.01, 0.5, 0.1
+    run(tmp_path, UNIFORM, "mesh_refinement/refinement=none", "mesh/nx1=8",
+        "time/integrator=rk1", f"time/tlim={dt}", "hydro/fofc=false",
+        "hydro/reconstruct=dc", "hydro/rsolver=llf", "problem/shock_dir=2",
+        f"problem/ul={vr}", f"problem/ur={vr}")
+    data = np.loadtxt(tmp_path / "tab/uniform.hydro_w.00001.tab")
+    # The reflected jump in radial momentum is 2 v_R at unit density.
+    speed = abs(vr) + np.sqrt(4./3.*p)
+    p_axis = max(0., p + vr**2 - speed*vr)
+    p_source = (2.*p + p_axis)/3.
+    expected = vr - 2.*dt/dr*(vr**2 + p - p_source)
+    assert data[0, 3]*data[0, 5] == pytest.approx(expected, abs=1.e-13)
+
+
 @pytest.mark.parametrize("eos", ["ideal", "isothermal"])
 def test_bondi(tmp_path, eos):
     """Volume-weighted errors against the steady solution with a fixed mask."""
