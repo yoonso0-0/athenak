@@ -89,6 +89,7 @@ class Hydro {
 
   // data
   ReconstructionMethod recon_method;
+  bool use_cylindrical_ppm = false;  // PPM4 with annular weights along x2
   Hydro_RSolver rsolver_method;
   EquationOfState *peos;  // chosen EOS
 

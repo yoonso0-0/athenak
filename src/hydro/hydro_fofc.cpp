@@ -35,6 +35,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   int ks = indcs.ks, ke = indcs.ke, nx3 = indcs.nx3;
 
   const bool cylindrical = pmy_pack->pcoord->axisymmetric;
+  const axisymmetric::RadialStates radial{use_cylindrical_ppm, wl3d, wr3d};
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
 
@@ -76,7 +77,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         Real divf = dtodx1*(flx1(m,n,k,j,i+1) - flx1(m,n,k,j,i));
         if (cylindrical) {
           divf += dtodx2*axisymmetric::FluxDifference(
-              size.d_view(m), eos, w0_, flx2, m,n,j,i,js);
+              size.d_view(m), eos, w0_, flx2, radial, m,n,j,i,js);
         } else if (multi_d) {
           divf += dtodx2*(flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i));
         }

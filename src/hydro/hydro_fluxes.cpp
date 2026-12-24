@@ -20,6 +20,7 @@
 #include "hydro.hpp"
 #include "eos/eos.hpp"
 #include "reconstruct/recon.hpp"
+#include "reconstruct/ppm_cyl.hpp"
 #include "hydro/rsolvers/advect_hyd.hpp"
 #include "hydro/rsolvers/llf_hyd.hpp"
 #include "hydro/rsolvers/hlle_hyd.hpp"
@@ -152,8 +153,22 @@ void Hydro::CalculateFluxes(Driver *pdriver, int stage) {
   if (pmy_pack->pmesh->multi_d) {
     auto &flx2 = uflx.x2f;
     // Reconstruction over cells j in [jl2-1, ju2], i in [itl, itu], k in [ktl, ktu]
-    ReconDispatch<IVY>(recon_method_, "hflux_x2_recon", nmb1,
-        ktl, ktu, jl2-1, ju2, itl, itu, eos_, true, nvars, w0_, wl_, wr_);
+    if (use_cylindrical_ppm) {
+      // This is the last reconstruction on a meridional slice. Both the
+      // predictor and RK update reuse these states for pressure quadrature.
+      par_for("hflux_radial_recon", DevExeSpace(), 0, nmb1, 0, nvars-1,
+        ktl, ktu, jl2-1, ju2, itl, itu,
+        KOKKOS_LAMBDA(int m, int n, int k, int j, int i) {
+          const auto &s = size_.d_view(m);
+          const Real x = round(s.x2min/s.dx2) + (j-js);
+          axisymmetric::RadialPPM4(x, w0_(m,n,k,j-2,i), w0_(m,n,k,j-1,i),
+              w0_(m,n,k,j,i), w0_(m,n,k,j+1,i), w0_(m,n,k,j+2,i),
+              wr_(m,n,k,j,i), wl_(m,n,k,j+1,i));
+        });
+    } else {
+      ReconDispatch<IVY>(recon_method_, "hflux_x2_recon", nmb1,
+          ktl, ktu, jl2-1, ju2, itl, itu, eos_, true, nvars, w0_, wl_, wr_);
+    }
 
     // Riemann solve over faces j in [jl2, ju2]
     par_for("hflux_x2_rsolve", DevExeSpace(),

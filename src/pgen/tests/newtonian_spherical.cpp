@@ -37,6 +37,7 @@
 #include "athena.hpp"
 #include "globals.hpp"
 #include "parameter_input.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/eos.hpp"
@@ -63,6 +64,7 @@ struct SphericalFlowData {
   Real mask_velocity;  // radial; <0 for Bondi inflow, >0 for the Parker wind
   bool is_ideal;
   bool is_wind;
+  bool use_centroid;
   bool reset_ic = false;
 };
 
@@ -185,6 +187,14 @@ void SphericalPrimitive(const SphericalFlowData p, const Real x1, const Real x2,
   vel3 = velr*x3*inv_radius;
 }
 
+// Use the same radial quadrature for initial, reference and fixed boundary
+// states as for the point-mass force. This includes reflected ghost rings.
+KOKKOS_INLINE_FUNCTION
+Real FlowX2(const SphericalFlowData &p, const RegionSize &s, int j, int nx2) {
+  const Real center = CellCenterX(j, nx2, s.x2min, s.x2max);
+  return p.use_centroid ? axisymmetric::Centroid(center, s.dx2) : center;
+}
+
 // Overwrite one boundary cell with the conserved analytic state at (x1,x2,x3).
 KOKKOS_INLINE_FUNCTION
 void SetAnalyticState(const SphericalFlowData p, const DvceArray5D<Real> &u0,
@@ -227,8 +237,7 @@ void FixedSphericalBoundary(Mesh *pm) {
 
   par_for("spherical_flow_bc_x1", DevExeSpace(), 0, nmb-1, 0, n3-1, 0, n2-1, 0, ng-1,
   KOKKOS_LAMBDA(int m, int k, int j, int g) {
-    const Real x2 = CellCenterX(j-js, indcs.nx2, size.d_view(m).x2min,
-                                size.d_view(m).x2max);
+    const Real x2 = FlowX2(p, size.d_view(m), j-js, indcs.nx2);
     const Real x3 = CellCenterX(k-ks, indcs.nx3, size.d_view(m).x3min,
                                 size.d_view(m).x3max);
     if (mb_bcs.d_view(m, BoundaryFace::inner_x1) == BoundaryFlag::user) {
@@ -253,14 +262,12 @@ void FixedSphericalBoundary(Mesh *pm) {
                                 size.d_view(m).x3max);
     if (mb_bcs.d_view(m, BoundaryFace::inner_x2) == BoundaryFlag::user) {
       const int j = g;
-      const Real x2 = CellCenterX(j-js, indcs.nx2, size.d_view(m).x2min,
-                                  size.d_view(m).x2max);
+      const Real x2 = FlowX2(p, size.d_view(m), j-js, indcs.nx2);
       SetAnalyticState(p, u0, m, k, j, i, x1, x2, x3, nhydro, nscalars);
     }
     if (mb_bcs.d_view(m, BoundaryFace::outer_x2) == BoundaryFlag::user) {
       const int j = je + 1 + g;
-      const Real x2 = CellCenterX(j-js, indcs.nx2, size.d_view(m).x2min,
-                                  size.d_view(m).x2max);
+      const Real x2 = FlowX2(p, size.d_view(m), j-js, indcs.nx2);
       SetAnalyticState(p, u0, m, k, j, i, x1, x2, x3, nhydro, nscalars);
     }
   });
@@ -270,8 +277,7 @@ void FixedSphericalBoundary(Mesh *pm) {
   KOKKOS_LAMBDA(int m, int g, int j, int i) {
     const Real x1 = CellCenterX(i-is, indcs.nx1, size.d_view(m).x1min,
                                 size.d_view(m).x1max);
-    const Real x2 = CellCenterX(j-js, indcs.nx2, size.d_view(m).x2min,
-                                size.d_view(m).x2max);
+    const Real x2 = FlowX2(p, size.d_view(m), j-js, indcs.nx2);
     if (mb_bcs.d_view(m, BoundaryFace::inner_x3) == BoundaryFlag::user) {
       const int k = g;
       const Real x3 = CellCenterX(k-ks, indcs.nx3, size.d_view(m).x3min,
@@ -330,6 +336,7 @@ void ProblemGenerator::NewtonianSphericalFlow(ParameterInput *pin, const bool re
 
   auto &eos = phydro->peos->eos_data;
   spherical_flow.is_ideal = eos.is_ideal;
+  spherical_flow.use_centroid = phydro->use_cylindrical_ppm;
   spherical_flow.mask_radius = phydro->sphere_mask_radius;
 
   if (phydro->sphere_mask_bc != hydro::Hydro::SphereMaskBC::spherical_wind) {
@@ -441,8 +448,7 @@ void ProblemGenerator::NewtonianSphericalFlow(ParameterInput *pin, const bool re
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
     const Real x1 = CellCenterX(i-is, indcs.nx1, size.d_view(m).x1min,
                                 size.d_view(m).x1max);
-    const Real x2 = CellCenterX(j-js, indcs.nx2, size.d_view(m).x2min,
-                                size.d_view(m).x2max);
+    const Real x2 = FlowX2(p, size.d_view(m), j-js, indcs.nx2);
     const Real x3 = CellCenterX(k-ks, indcs.nx3, size.d_view(m).x3min,
                                 size.d_view(m).x3max);
     Real dens, eint = 0.0, v1, v2, v3;

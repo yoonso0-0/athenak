@@ -28,12 +28,13 @@ def simulate(out, *args, problem=EXAMPLE):
 
 
 @pytest.mark.parametrize("ntheta", [17, 32])
-def test_arc(tmp_path, ntheta):
+@pytest.mark.parametrize("recon", ["ppm4", "ppm4_cyl"])
+def test_arc(tmp_path, ntheta, recon):
     """Nearest-cell ring samples straddling the discontinuity at the mask."""
     radius = 0.101
     hst = simulate(tmp_path, "time/nlim=0", "sphere_mask/vel_r=3",
                    f"problem/flux_radii={radius}", "problem/flux_ninterp=1",
-                   f"problem/flux_ntheta={ntheta}")
+                   f"problem/flux_ntheta={ntheta}", f"hydro/reconstruct={recon}")
     header = (tmp_path / "BHLAxisymmetric.user.flux0.hst").read_text()
     assert f"# nangles={ntheta}\n" in header
     assert "# symmetry_factor=1\n" in header
@@ -45,7 +46,11 @@ def test_arc(tmp_path, ntheta):
     r = np.linalg.norm(centers, axis=0)
     tagged = r < 0.1
     assert 0 < tagged.sum() < ntheta
-    vr = 3 * (centers * normal).sum(axis=0) / r
+    # Membership always uses cell centers. The cylindrical scheme samples
+    # the prescribed wind direction at the annular centroid.
+    if recon == "ppm4_cyl":
+        centers[1] += 1. / (12 * 64**2 * centers[1])
+    vr = 3 * (centers * normal).sum(axis=0) / np.linalg.norm(centers, axis=0)
     area = -2 * np.pi * radius**2 * np.diff(np.cos(edges))
     expected = np.sum((area * vr)[tagged])
     # Uniform ambient flow cancels between opposite rings.
@@ -59,13 +64,14 @@ def test_arc(tmp_path, ntheta):
     assert hst["domain"][0, 4] == 0.
 
 
-def test_matched_fluxes(tmp_path):
+@pytest.mark.parametrize("recon", ["ppm4", "ppm4_cyl"])
+def test_matched_fluxes(tmp_path, recon):
     """Compare with the full 3D SMR run described in inputs/hydro/axisymmetric.md."""
     ref = [[-0.867867375, -2.21269137], [-1.17685121, -3.08351005]]
     fluxes = []
     for ntheta in (128, 512):
         hst = simulate(tmp_path / str(ntheta), "time/tlim=0.1",
-                       f"problem/flux_ntheta={ntheta}")
+                       f"problem/flux_ntheta={ntheta}", f"hydro/reconstruct={recon}")
         assert all(np.isfinite(data).all() for data in hst.values())
         flux = np.array([hst["flux0"], hst["flux1"]])
         np.testing.assert_array_equal(flux[:, :, 5:7], 0.)
@@ -77,13 +83,14 @@ def test_matched_fluxes(tmp_path):
 
 
 @pytest.mark.parametrize("bc", ["reflecting", "non_slipping", "spherical_wind"])
-def test_isothermal(tmp_path, bc):
+@pytest.mark.parametrize("recon", ["ppm4", "ppm4_cyl"])
+def test_isothermal(tmp_path, bc, recon):
     text = EXAMPLE.read_text().replace("eos = ideal", "eos = isothermal")
     text = text.replace("gamma = 1.6666666666666667", "iso_sound_speed = 1.0")
     problem = tmp_path / "iso.athinput"
     problem.write_text(text.replace("hllc", "hlle"))
     hst = simulate(tmp_path, f"sphere_mask/bc={bc}", "sphere_mask/vel_r=4",
-                   "time/tlim=0.05", problem=problem)
+                   "time/tlim=0.05", f"hydro/reconstruct={recon}", problem=problem)
     assert all(np.isfinite(data).all() for data in hst.values())
     assert hst["flux0"].shape[1] == 8  # no internal energy
     assert (hst["domain"][-1, 4] > 0.) == (bc == "spherical_wind")

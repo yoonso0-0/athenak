@@ -23,14 +23,27 @@ Real RingVolume(const RegionSize &s, Real radius) {
   return 2.0*M_PI*radius*s.dx1*s.dx2;
 }
 
+// Annular centroid, including signed ghost rings. The axis is a face.
+KOKKOS_INLINE_FUNCTION
+Real Centroid(Real center, Real dr) {
+  return center + dr*dr/(12.0*center);
+}
+
+// Radial reconstruction is last on a slice, so its face states remain
+// available for source quadrature through the end of the RK stage.
+struct RadialStates {
+  bool ppm;
+  DvceArray5D<Real> wl, wr;
+};
+
 // The radial momentum equation has a +p/R source for zero swirl. Subtract
 // the radial mean pressure from both fluxes before weighting by radius
-// to cancel constant pressure. Use cell pressure away from the axis.
+// to cancel constant pressure.
 // js is the first active row. Extend R with sign for FOFC ghosts.
 KOKKOS_INLINE_FUNCTION
 Real FluxDifference(const RegionSize &s, const EOS_Data &eos,
                     const DvceArray5D<Real> &w, const DvceArray5D<Real> &flux,
-                    int m, int n, int j, int i, int js) {
+                    const RadialStates &states, int m, int n, int j, int i, int js) {
   const Real r = s.x2min + (j-js)*s.dx2;
   Real p = 0.0;
   if (n == IM2) {
@@ -43,6 +56,14 @@ Real FluxDifference(const RegionSize &s, const EOS_Data &eos,
       // Some solvers give negative normal stress in a strong rarefaction.
       const Real p_axis = fmax(0.0, flux(m,IM2,0,js,i));
       p += (p_axis - p)/3.0;
+    } else if (states.ppm) {
+      // Simpson integration of the limited parabola (Mignone 2014,
+      // Eqs. 43, 47, 67). Convert the volume mean to a radial mean
+      // using the two face pressures reconstructed from this cell.
+      const int v = eos.is_ideal ? IEN : IDN;
+      const Real scale = eos.is_ideal ? eos.gamma-1.0 : SQR(eos.iso_cs);
+      const Real dp = scale*(states.wr(m,v,0,j,i) - states.wl(m,v,0,j+1,i));
+      p += dp*s.dx2/(12.0*(r+0.5*s.dx2));
     }
   }
   const Real lower = flux(m,n,0,j,i) - p;

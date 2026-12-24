@@ -201,6 +201,15 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
 
     // select reconstruction method (default PLM)
     std::string xorder = pin->GetOrAddString("hydro","reconstruct","plm");
+    if (xorder == "ppm4_cyl") {
+      if (!ppack->pcoord->axisymmetric) {
+        std::cerr << "reconstruct=ppm4_cyl requires <coord>/axisymmetric=true."
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      use_cylindrical_ppm = true;
+      xorder = "ppm4";  // same axial reconstruction and ghost requirements
+    }
     if (xorder.compare("dc") == 0) {
       recon_method = ReconstructionMethod::dc;
     } else if (xorder.compare("plm") == 0) {

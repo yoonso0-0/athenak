@@ -15,6 +15,7 @@
 #include <string> // string
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "coordinates/cartesian_ks.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "eos/eos.hpp"
@@ -345,6 +346,7 @@ void SourceTerms::PointParticleGravity(const DvceArray5D<Real> &w0,
   // coefficients depend only on the softening length h, so precompute them
   // here, outside the kernel.
   const Real gm = point_particle_gm;
+  const bool use_centroid = pmy_pack->phydro && pmy_pack->phydro->use_cylindrical_ppm;
   const Real h = softening_length;
   const Real h_over_2 = 0.5 * h;
 
@@ -374,7 +376,8 @@ void SourceTerms::PointParticleGravity(const DvceArray5D<Real> &w0,
 
         Real &x2min = size.d_view(m).x2min;
         Real &x2max = size.d_view(m).x2max;
-        const Real x2v = CellCenterX(j - js, indcs.nx2, x2min, x2max);
+        Real x2v = CellCenterX(j - js, indcs.nx2, x2min, x2max);
+        if (use_centroid) x2v = axisymmetric::Centroid(x2v, size.d_view(m).dx2);
 
         Real &x3min = size.d_view(m).x3min;
         Real &x3max = size.d_view(m).x3max;

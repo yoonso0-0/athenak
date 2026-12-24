@@ -28,6 +28,7 @@ TaskStatus Hydro::RKUpdate(Driver *pdriver, int stage) {
   int js = indcs.js, je = indcs.je;
   int ks = indcs.ks, ke = indcs.ke;
   const bool cylindrical = pmy_pack->pcoord->axisymmetric;
+  const axisymmetric::RadialStates radial{use_cylindrical_ppm, wl3d, wr3d};
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
 
@@ -58,7 +59,7 @@ TaskStatus Hydro::RKUpdate(Driver *pdriver, int stage) {
     // Fluxes must be summed in pairs to symmetrize round-off error in each dir
     if (cylindrical) {
       const auto &s = mbsize.d_view(m);
-      divf += axisymmetric::FluxDifference(s, eos, w0_, flx2, m,n,j,i,js)/s.dx2;
+      divf += axisymmetric::FluxDifference(s, eos, w0_, flx2, radial, m,n,j,i,js)/s.dx2;
     } else if (multi_d) {
       divf += (flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i))/mbsize.d_view(m).dx2;
     }

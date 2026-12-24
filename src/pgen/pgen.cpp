@@ -948,6 +948,8 @@ void ProblemGenerator::CallProblemGenerator(ParameterInput *pin, bool is_restart
     BondiAccretion(pin, is_restart);
   } else if (pgen_fun_name.compare("cshock") == 0) {
     CShock(pin, is_restart);
+  } else if (pgen_fun_name.compare("cylindrical_expansion") == 0) {
+    CylindricalExpansion(pin, is_restart);
   } else if (pgen_fun_name.compare("divb_amr") == 0) {
     DivBAMR(pin, is_restart);
   } else if (pgen_fun_name.compare("diffusion") == 0) {

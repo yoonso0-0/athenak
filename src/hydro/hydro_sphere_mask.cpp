@@ -70,6 +70,7 @@
 #include "athena.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "coordinates/coordinates.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "driver/driver.hpp"
@@ -450,6 +451,7 @@ TaskStatus Hydro::MaskSphereImpl(bool pre) {
   SphereMaskBC bc = sphere_mask_bc;
   Real dens0 = sm_dens, v10 = sm_vel1, v20 = sm_vel2, v30 = sm_vel3, eint0 = sm_eint;
   Real velr0 = sm_velr;
+  const bool use_centroid = use_cylindrical_ppm;
   Real scal0 = sm_scalar;
   int nhyd = nhydro, nscal = nscalars;
 
@@ -502,6 +504,11 @@ TaskStatus Hydro::MaskSphereImpl(bool pre) {
       } else {
         // radial velocity field of fixed magnitude velr0 (sign: >0 outward/wind,
         // <0 inward/accretion); direction is along the local position vector
+        // Keep mask membership center-based, but sample the wind at the centroid.
+        if (use_centroid) {
+          x2 = axisymmetric::Centroid(x2, dx2);
+          rr = sqrt(x1*x1 + x2*x2);
+        }
         Real rr_safe = fmax(rr, 1.0e-12*rad);
         Real rhat1 = x1/rr_safe;
         Real rhat2 = multi_d ? x2/rr_safe : 0.0;
