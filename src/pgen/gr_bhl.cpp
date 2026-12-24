@@ -29,6 +29,7 @@
 #include "coordinates/cartesian_ks.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "coordinates/symmetric_sums.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
@@ -90,6 +91,7 @@ struct BhlParameters {
   Real rho_inf, eint_inf, ux_inf, uz_inf, wind_rmin;
   Real volume_rmin;
   std::vector<Real> volume_radii;
+  // In axisymmetry fold[] is zero and symmetry_factor is one.
   // Mirror symmetry: a reflecting face at z = 0 (zero inclination; any spin) or
   // y = 0 (a = 0) is a mirror plane. fold[d] is +1 (-1) if the mesh covers
   // x_d >= 0 (<= 0) with a reflecting face at x_d = 0, else 0. History values
@@ -294,6 +296,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   bhl.ux_inf = -uwind * cos_incl;
   bhl.uz_inf = -uwind * sin_incl;
+  if (pmbp->pcoord->axisymmetric && bhl.uz_inf != 0.0)
+    Fatal("Axisymmetric BHL requires the wind to be parallel to x1.");
   // An inclined wind breaks the z = 0 mirror symmetry.
   if (bhl.uz_inf != 0.0 && (pmy_mesh_->mesh_bcs[4] == BoundaryFlag::reflect ||
                             pmy_mesh_->mesh_bcs[5] == BoundaryFlag::reflect)) {
@@ -310,8 +314,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   user_hist_tags.clear();
   bhl.volume_radii.clear();
   if (user_hist) {
-    if (!pmy_mesh_->three_d)
-      Fatal("Spherical BHL history diagnostics require 3D.");
+    const bool cylindrical = pmbp->pcoord->axisymmetric;
+    if (!pmy_mesh_->three_d && !cylindrical)
+      Fatal("Spherical BHL histories require 3D or axisymmetric GR hydro.");
     const int old_nlev = pin->GetOrAddInteger("problem", "sphere_nlev", 5);
     const int nlev = pin->GetOrAddInteger("problem", "flux_nlev", old_nlev);
     const int ninterp = pin->GetOrAddInteger("problem", "flux_ninterp", -1);
@@ -345,6 +350,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         extent = std::min(extent, -lo[d]);
       if (!fold_hi)
         extent = std::min(extent, hi[d]);
+    }
+    if (cylindrical) {
+      // The quadrature and ring volumes already cover all azimuths.
+      bhl.symmetry_factor = 1;
+      bhl.fold[1] = bhl.fold[2] = 0;
+      extent_z = extent_xy;
     }
     for (std::size_t n = 0; n < flux_radii.size(); ++n) {
       const Real r_BL = flux_radii[n];
@@ -731,6 +742,7 @@ void PushToHarmonicCoords(const Real x_KS[3], const Real r_BL, const Real spin,
 // 2*nghost).
 void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
   auto *phydro = pm->pmb_pack->phydro;
+  const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
   auto &grid = *pm->pgen->spherical_grids[pdata->user_index];
   const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
   const Real gamma = phydro->peos->eos_data.gamma;
@@ -768,10 +780,16 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     // Cartesian coordinate values ("mesh coordinates").
     // - Equals x_KS without any flag or using HARMONIC_SLICED_KS
     // - Equals x_H if using CARTESIAN_HARMONIC
-    const Real x_cartesian[3] = {
+    Real x_cartesian[3] = {
         (r_spheroidal * cos(phi) - spin * sin(phi)) * sin(theta),
         (r_spheroidal * sin(phi) + spin * cos(phi)) * sin(theta),
         r_spheroidal * cos_theta};
+    // Evaluate scalar and axial fluxes at the rotated node. Transverse
+    // vector contributions cancel exactly in the azimuthal integral.
+    if (cylindrical) {
+      x_cartesian[1] = grid.interp_coord.h_view(n, 1);
+      x_cartesian[2] = 0.0;
+    }
 
     Real glower[4][4], gupper[4][4];
     ComputeMetricAndInverse(x_cartesian[0], x_cartesian[1], x_cartesian[2],
@@ -868,6 +886,12 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm) {
     fluxes_H[2] += enthalpy * ur_H * u_phi_H * sqrtdet_dOmega;
 #endif
   }
+  if (cylindrical) {
+    for (int n = 0; n < kSurfaceColumns; n += kFluxesPerChart) {
+      pdata->hdata[n + 2] = 0.0;  // ldot about z
+      pdata->hdata[n + 4] = pdata->hdata[n + 5] = 0.0;
+    }
+  }
 }
 
 //----------------------------------------------------------------------------------------
@@ -894,6 +918,7 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
              ux_inf = bhl.ux_inf, uz_inf = bhl.uz_inf,
              wind_rmin = bhl.wind_rmin;
   const int nji = indcs.nx2 * indcs.nx1;
+  const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
   const int nkji = indcs.nx3 * nji;
   Kokkos::parallel_reduce(
       "bhl_volume_history",
@@ -923,8 +948,9 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
         Real u_upper[4], u_lower[4];
         GetFourVelocity(glower, gupper, uu, u_upper, u_lower);
 
-        const Real vol =
-            size.d_view(m).dx1 * size.d_view(m).dx2 * size.d_view(m).dx3;
+        const auto &s = size.d_view(m);
+        const Real vol = cylindrical ? axisymmetric::RingVolume(s, y)
+                                     : s.dx1 * s.dx2 * s.dx3;
         const Real volume_weight = vol * SqrtMinusDetMetric(glower, gupper);
 
         const Real rho = w0(m, IDN, k, j, i);
@@ -1049,17 +1075,19 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
   pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
   for (int d = 0; d < 3; ++d) {
     pdata->label[d] = kVolumeGroups[group].labels[d];
-    pdata->hdata[d] = (bhl.fold[d] != 0)
-                          ? 0.0
-                          : bhl.symmetry_factor * sum.the_array[3 * group + d];
+    const bool vanishes =
+        bhl.fold[d] != 0 || (pm->pmb_pack->pcoord->axisymmetric && d > 0);
+    pdata->hdata[d] =
+        vanishes ? 0.0 : bhl.symmetry_factor * sum.the_array[3 * group + d];
   }
 }
 
 //----------------------------------------------------------------------------------------
-// History (user_hist=true, 3D): one file <basename>.user.<tag>.hst per tag,
-// with column labels that fit history.cpp's 10-character header field. The tags
-// are all flux surfaces (SurfaceHistory), then each volume's groups
-// (VolumeHistory). Radii in the input and in the headers are r_BL.
+// History (user_hist=true, 3D or axisymmetric): one file
+// <basename>.user.<tag>.hst per tag, with column labels that fit history.cpp's
+// 10-character header field. The tags are all flux surfaces (SurfaceHistory),
+// then each volume's groups (VolumeHistory). Radii in the input and in the
+// headers are r_BL.
 //
 // Lower spatial indices i (Pdot_i, Gr_i, dT^t_i) are mesh-chart components at
 // fixed mesh time, so these columns depend on the chart while mdot, edot and

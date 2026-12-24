@@ -43,6 +43,23 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
     std::exit(EXIT_FAILURE);
   }
 
+  axisymmetric = pin->DoesParameterExist("coord","axisymmetric") &&
+                 pin->GetBoolean("coord","axisymmetric");
+  if (axisymmetric) {
+    const auto &mesh = *ppack->pmesh;
+    const auto &box = mesh.mesh_size;
+    if (!is_general_relativistic || !pin->DoesBlockExist("hydro") ||
+        pin->DoesBlockExist("mhd") || pin->DoesBlockExist("radiation") ||
+        mesh.adaptive || !mesh.two_d || box.x2min != 0.0 ||
+        mesh.mesh_bcs[BoundaryFace::inner_x2] != BoundaryFlag::reflect ||
+        box.x3min != -box.x3max) {
+      std::cerr << "axisymmetric requires fixed-metric GR hydro, uniform or static "
+                << "refinement, nx2>1, x2min=0, ix2_bc=reflect, nx3=1 and "
+                << "x3min=-x3max." << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
   // Read properties of metric and excision from input file for GR.
   if (is_general_relativistic || is_dynamical_relativistic) {
 #if CARTESIAN_HARMONIC_ENABLED || HARMONIC_SLICED_KS_ENABLED
@@ -84,6 +101,10 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
       coord_data.bh_excise = false;
     }
 
+    if (axisymmetric && coord_data.bh_spin != 0.0) {
+      std::cerr << "Axisymmetry about x requires a=0." << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
     if (coord_data.bh_excise) {
       // Set the density and pressure to which cells inside the excision radius will
       // be reset to.  Primitive velocities will be set to zero.
@@ -162,7 +183,8 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
 // Coordinate (geometric) source term function for GR hydrodynamics
 
 void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &eos,
-                                const Real dt, DvceArray5D<Real> &cons) {
+                                const Real dt, DvceArray5D<Real> &cons,
+                                int halo) {
   // capture variables for kernel
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   int is = indcs.is; int ie = indcs.ie;
@@ -175,7 +197,9 @@ void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &e
   Real gamma_prime = eos.gamma / (eos.gamma - 1.0);
 
   int nmb1 = pmy_pack->nmb_thispack - 1;
-  par_for("coord_src", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
+  const bool cylindrical = axisymmetric;
+  // The axisymmetric FOFC predictor also needs the first layer of x,R ghosts.
+  par_for("coord_src", DevExeSpace(), 0, nmb1, ks, ke, js-halo, je+halo, is-halo, ie+halo,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
     // Extract components of metric
     Real &x1min = size.d_view(m).x1min;
@@ -232,6 +256,14 @@ void Coordinates::CoordSrcTerms(const DvceArray5D<Real> &prim, const EOS_Data &e
     Real s_1 = GeodesicSource(dg_dx1, tt);
     Real s_2 = GeodesicSource(dg_dx2, tt);
     Real s_3 = GeodesicSource(dg_dx3, tt);
+
+    // The cylindrical volume element adds sqrt(-g) T^phi_phi/R to
+    // radial momentum. For meridional flow T^phi_phi = p. Cell centers
+    // (including reflected ghosts) have signed R != 0.
+    if (cylindrical) {
+      s_2 += pgas/x2v;
+      s_3 = 0.0;
+    }
 
     // Add source terms to conserved quantities
     cons(m,IM1,k,j,i) += dt * (sqrt_mg*s_1);

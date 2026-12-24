@@ -49,6 +49,7 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
   auto eos = eos_data;
   Real gm1 = eos_data.gamma - 1.0;
 
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
   auto &spin = pmy_pack->pcoord->coord_data.bh_spin;
   auto &use_excise = pmy_pack->pcoord->coord_data.bh_excise;
@@ -77,7 +78,8 @@ void IdealGRHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     u.d  = cons(m,IDN,k,j,i);
     u.mx = cons(m,IM1,k,j,i);
     u.my = cons(m,IM2,k,j,i);
-    u.mz = cons(m,IM3,k,j,i);
+    u.mz = cylindrical ? 0.0 : cons(m,IM3,k,j,i);
+    if (cylindrical && !only_testfloors) cons(m,IM3,k,j,i) = 0.0;
     u.e  = cons(m,IEN,k,j,i);
 
     // Extract components of metric
@@ -214,6 +216,7 @@ void IdealGRHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   int &is = indcs.is, &js = indcs.js, &ks = indcs.ks;
   auto &size = pmy_pack->pmb->mb_size;
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   auto &flat = pmy_pack->pcoord->coord_data.is_minkowski;
   auto &spin = pmy_pack->pcoord->coord_data.bh_spin;
   int &nhyd  = pmy_pack->phydro->nhydro;
@@ -244,7 +247,7 @@ void IdealGRHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &
     w.d  = prim(m,IDN,k,j,i);
     w.vx = prim(m,IVX,k,j,i);
     w.vy = prim(m,IVY,k,j,i);
-    w.vz = prim(m,IVZ,k,j,i);
+    w.vz = cylindrical ? 0.0 : prim(m,IVZ,k,j,i);
     w.e  = prim(m,IEN,k,j,i);
 
     // call p2c function

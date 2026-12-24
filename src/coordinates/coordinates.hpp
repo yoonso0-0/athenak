@@ -58,6 +58,7 @@ class Coordinates {
   ~Coordinates() {}
 
   // flags to denote relativistic dynamics in these coordinates
+  bool axisymmetric = false;  // meridional (x,R) half-plane with zero swirl
   bool is_special_relativistic = false;
   bool is_general_relativistic = false;
   bool is_dynamical_relativistic = false;
@@ -71,7 +72,7 @@ class Coordinates {
 
   // functions
   void CoordSrcTerms(const DvceArray5D<Real> &w0, const EOS_Data &eos, const Real dt,
-                     DvceArray5D<Real> &u0);
+                     DvceArray5D<Real> &u0, int halo = 0);
   void CoordSrcTerms(const DvceArray5D<Real> &w0, const DvceArray5D<Real> &bcc,
                      const EOS_Data &eos, const Real dt, DvceArray5D<Real> &u0);
   void SetExcisionMasks(DvceArray4D<bool> &floor, DvceArray4D<bool> &flux);

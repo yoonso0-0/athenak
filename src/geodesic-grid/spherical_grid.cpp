@@ -89,6 +89,16 @@ void SphericalGrid::SetInterpolationCoordinates() {
     }
   }
 
+  // Rotate each quadrature node onto the meridional half-plane.
+  // Vector components at these nodes are in the local (x,R,phi) basis.
+  if (pmy_pack->pcoord->axisymmetric) {
+    for (int n=0; n<nangles; ++n) {
+      interp_coord.h_view(n,1) = std::hypot(interp_coord.h_view(n,1),
+                                            interp_coord.h_view(n,2));
+      interp_coord.h_view(n,2) = 0.0;
+    }
+  }
+
   // sync dual arrays
   interp_coord.template modify<HostMemSpace>();
   interp_coord.template sync<DevExeSpace>();
@@ -297,6 +307,7 @@ void SphericalGrid::InterpolateToSphere(int vs, int ve, DvceArray5D<Real>& val) 
   int nang1 = nangles - 1;
   int nvars = ve - vs + 1;
   int nvar1 = nvars - 1;
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   int nintp = ninterp;
   int nleft = nintp/2;
 
@@ -319,6 +330,11 @@ void SphericalGrid::InterpolateToSphere(int vs, int ve, DvceArray5D<Real>& val) 
       Real int_value = 0.0;
       for (int i=0; i<nintp; i++) {
         for (int j=0; j<nintp; j++) {
+          if (cylindrical) {
+            Real weight = iwghts.d_view(n,i,0)*iwghts.d_view(n,j,1);
+            int_value += weight*val(ii0,v+vs,ks,ii2+j+js-nleft,ii1+i+is-nleft);
+            continue;
+          }
           for (int k=0; k<nintp; k++) {
             Real iwght = iwghts.d_view(n,i,0)*iwghts.d_view(n,j,1)*iwghts.d_view(n,k,2);
             int_value += iwght*val(ii0,v+vs,ii3+k+ks-nleft,ii2+j+js-nleft,ii1+i+is-nleft);
