@@ -1,0 +1,86 @@
+# AthenaK input file: uniform passive scalar (=1) in a strong double rarefaction.
+#
+# Two streams moving apart leave a near vacuum, where the high-order update needs FOFC.
+# The scalar must stay at 1 next to the faces where FOFC replaces the mass flux.
+# tst/test_suite/nr/test_nr_fofc_scalar_cpu.py refines the mesh and points the flow along
+# x1, x2 or x3, and also runs this file with <mhd> in place of <hydro>.
+
+<comment>
+problem   = uniform passive scalar with first-order flux correction
+
+<job>
+basename  = fofc_scalar
+
+<mesh>
+nghost    = 4          # Number of ghost cells
+nx1       = 8          # Number of zones in X1-direction
+x1min     = -0.5       # minimum value of X1
+x1max     = 0.5        # maximum value of X1
+ix1_bc    = outflow    # inner-X1 boundary flag
+ox1_bc    = outflow    # outer-X1 boundary flag
+
+nx2       = 8          # Number of zones in X2-direction
+x2min     = -0.5       # minimum value of X2
+x2max     = 0.5        # maximum value of X2
+ix2_bc    = outflow    # inner-X2 boundary flag
+ox2_bc    = outflow    # outer-X2 boundary flag
+
+nx3       = 8          # Number of zones in X3-direction
+x3min     = -0.5       # minimum value of X3
+x3max     = 0.5        # maximum value of X3
+ix3_bc    = outflow    # inner-X3 boundary flag
+ox3_bc    = outflow    # outer-X3 boundary flag
+
+<meshblock>
+nx1       = 8          # Number of zones in X1-direction
+nx2       = 8          # Number of zones in X2-direction
+nx3       = 8          # Number of zones in X3-direction
+
+<time>
+evolution  = dynamic    # dynamic/kinematic/static
+integrator = rk2        # time integration algorithm
+cfl_number = 0.3        # The Courant, Friedrichs, & Lewy (CFL) Number
+nlim       = -1         # cycle limit
+tlim       = 0.02       # time limit
+ndiag      = 1000       # cycles between diagostic output
+
+<hydro>
+eos         = ideal     # EOS type
+reconstruct = ppm4      # spatial reconstruction method
+rsolver     = hlle      # Riemann-solver to be used
+gamma       = 1.6666666666666667  # gamma = C_p/C_v
+pfloor      = 1.0e-30   # pressure floor
+nscalars    = 1         # number of passive scalars
+fofc        = true      # first-order flux correction
+
+<problem>
+pgen_name = shock_tube  # problem generator name
+shock_dir = 1           # direction of the flow
+xshock    = 0.0         # position of initial discontinuity
+dl        = 1.0         # left state, moving to the left
+ul        = -8.0
+vl        = 0.0
+wl        = 0.0
+pl        = 0.4
+bxl       = 0.1         # magnetic field, used by MHD only
+byl       = 0.1
+bzl       = 0.0
+yl        = 1.0         # scalar
+dr        = 0.5         # right state, moving to the right
+ur        = 8.0
+vr        = 0.0
+wr        = 0.0
+pr        = 0.4
+bxr       = 0.1
+byr       = 0.1
+bzr       = 0.0
+yr        = 1.0
+
+<output1>
+file_type = bin         # primitive variables, including the scalar
+variable  = hydro_w
+dcycle    = 5
+
+<output2>
+file_type = log         # numbers of floored cells and of cells flagged by FOFC
+dcycle    = 1

@@ -24,7 +24,9 @@ namespace hydro {
 //! estimate of the updated conserved variables is made. This estimate is then used to
 //! flag any cell where floors will be required during the conversion to primitives. Then
 //! the fluxes on the faces of flagged cells are replaced with first-order LLF fluxes.
-//! Often this is enough to prevent floors from being needed. The FOFC infrastructure is
+//! Often this is enough to prevent floors from being needed. Passive scalar fluxes are
+//! reset to the first-order upwind values carried by the new mass flux, so that they stay
+//! consistent with the update of the density. The FOFC infrastructure is
 //! also exploited for BH excision. If a cell is about the horizon, FOFC is automatically
 //! triggered (without estimating updated conserved variables).
 
@@ -46,9 +48,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto &size = pmy_pack->pmb->mb_size;
 
   const int nhyd_ = nhydro;
-  // Keep the wind tracer upwinded with the corrected mass flux on both
-  // meridional faces. Leave the Cartesian correction path unchanged.
-  const int nvars = nhydro + (cylindrical ? nscalars : 0);
+  const int nvars = nhydro + nscalars;
   auto &w0_ = w0;
   auto &eos = peos->eos_data;
   if (use_fofc) {
@@ -346,6 +346,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k,j,i) = flux.my;
         flx3(m,IM2,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k,j,i) = flux.e;}
+        for (int n=nhyd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? k-1 : k;
+          flx3(m,n,k,j,i) = flux.d*w0_(m,n,up,j,i);
+        }
 
         // replace x3-flux at k+1
         // load left state, permutting components of vectors (just wk from above)
@@ -383,6 +387,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k+1,j,i) = flux.my;
         flx3(m,IM2,k+1,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
+        for (int n=nhyd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? k : k+1;
+          flx3(m,n,k+1,j,i) = flux.d*w0_(m,n,up,j,i);
+        }
       }
 
       // reset FOFC flag (do not reset excision flag)

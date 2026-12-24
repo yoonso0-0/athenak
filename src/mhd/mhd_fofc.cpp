@@ -23,7 +23,9 @@ namespace mhd {
 //! estimate of the updated conserved variables is made. This estimate is then used to
 //! flag any cell where floors will be required during the conversion to primitives. Then
 //! the fluxes on the faces of flagged cells are replaced with first-order LLF fluxes.
-//! Often this is enough to prevent floors from being needed.  The FOFC infrastructure is
+//! Often this is enough to prevent floors from being needed.  Passive scalar fluxes are
+//! reset to the first-order upwind values carried by the new mass flux, so that they stay
+//! consistent with the update of the density.  The FOFC infrastructure is
 //! also exploited for BH excision.  If a cell is about the horizon, FOFC is automatically
 //! triggered (without estimating updated conserved variables).
 
@@ -42,6 +44,8 @@ void MHD::FOFC(Driver *pdriver, int stage) {
   auto flx3 = uflx.x3f;
   auto &size = pmy_pack->pmb->mb_size;
 
+  const int nmhd_ = nmhd;
+  const int nvars = nmhd + nscalars;
   auto &bcc0_ = bcc0;
   auto &e3x1_ = e3x1;
   auto &e2x1_ = e2x1;
@@ -55,7 +59,6 @@ void MHD::FOFC(Driver *pdriver, int stage) {
     Real &gam1 = pdriver->gam1[stage-1];
     Real beta_dt = (pdriver->beta[stage-1])*(pmy_pack->pmesh->dt);
 
-    int &nmhd_ = nmhd;
     auto &u0_ = u0;
     auto &u1_ = u1;
     auto &utest_ = utest;
@@ -193,6 +196,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx1(m,IM2,k,j,i) = flux.my;
         flx1(m,IM3,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx1(m,IEN,k,j,i) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? i-1 : i;
+          flx1(m,n,k,j,i) = flux.d*w0_(m,n,k,j,up);
+        }
         e3x1_(m,k,j,i) = flux.by;
         e2x1_(m,k,j,i) = flux.bz;
       }
@@ -246,6 +253,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j,i) = flux.my;
         flx2(m,IM1,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j,i) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? j-1 : j;
+          flx2(m,n,k,j,i) = flux.d*w0_(m,n,k,up,i);
+        }
         e1x2_(m,k,j,i) = flux.by;
         e3x2_(m,k,j,i) = flux.bz;
       }
@@ -299,6 +310,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k,j,i) = flux.my;
         flx3(m,IM2,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k,j,i) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? k-1 : k;
+          flx3(m,n,k,j,i) = flux.d*w0_(m,n,up,j,i);
+        }
         e2x3_(m,k,j,i) = flux.by;
         e1x3_(m,k,j,i) = flux.bz;
       }
@@ -370,6 +385,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx1(m,IM2,k,j,i+1) = flux.my;
         flx1(m,IM3,k,j,i+1) = flux.mz;
         if (eos.is_ideal) {flx1(m,IEN,k,j,i+1) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? i : i+1;
+          flx1(m,n,k,j,i+1) = flux.d*w0_(m,n,k,j,up);
+        }
         e3x1_(m,k,j,i+1) = flux.by;
         e2x1_(m,k,j,i+1) = flux.bz;
       }
@@ -423,6 +442,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j+1,i) = flux.my;
         flx2(m,IM1,k,j+1,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j+1,i) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? j : j+1;
+          flx2(m,n,k,j+1,i) = flux.d*w0_(m,n,k,up,i);
+        }
         e1x2_(m,k,j+1,i) = flux.by;
         e3x2_(m,k,j+1,i) = flux.bz;
       }
@@ -476,6 +499,10 @@ void MHD::FOFC(Driver *pdriver, int stage) {
         flx3(m,IM1,k+1,j,i) = flux.my;
         flx3(m,IM2,k+1,j,i) = flux.mz;
         if (eos.is_ideal) {flx3(m,IEN,k+1,j,i) = flux.e;}
+        for (int n=nmhd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? k : k+1;
+          flx3(m,n,k+1,j,i) = flux.d*w0_(m,n,up,j,i);
+        }
         e2x3_(m,k+1,j,i) = flux.by;
         e1x3_(m,k+1,j,i) = flux.bz;
       }
