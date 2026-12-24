@@ -128,6 +128,12 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   has_any_sts_diffusion = has_sts_viscosity || has_sts_conduction;
+  if (ppack->pcoord->axisymmetric &&
+      (has_explicit_viscosity || has_explicit_conduction || has_any_sts_diffusion)) {
+    std::cerr << "Axisymmetric GR hydro does not implement viscosity or conduction."
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 
   // (3) read time-evolution option [already error checked in driver constructor]
   // Then initialize memory and algorithms for reconstruction and Riemann solvers

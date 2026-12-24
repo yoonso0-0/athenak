@@ -64,6 +64,7 @@ KOKKOS_INLINE_FUNCTION
 static Real TemperatureResidual(struct bondi_pgen pgen, Real t, Real r);
 
 struct bondi_pgen {
+  bool meridional;          // Schwarzschild in any of the fixed GR charts
   Real spin;                // black hole spin
   Real dexcise, pexcise;    // excision parameters
   Real n_adi, k_adi, gm;    // hydro EOS parameters
@@ -100,10 +101,16 @@ void ProblemGenerator::BondiAccretion(ParameterInput *pin, const bool restart) {
     }
   }
 
+  if (pmbp->pcoord->axisymmetric && !pmbp->pcoord->coord_data.bh_excise) {
+    std::cerr << "Axisymmetric Bondi requires a Schwarzschild metric with excision."
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
   // set user-defined BCs and error function pointers
   pgen_final_func = BondiErrors;
   user_bcs_func = FixedBondiInflow;
-  if (restart) return;
+  if (restart && !pmbp->pcoord->axisymmetric) return;
 
   // Read problem-specific parameters from input file
   // global parameters
@@ -126,6 +133,7 @@ void ProblemGenerator::BondiAccretion(ParameterInput *pin, const bool restart) {
   bondi.temp_max = 1.0e1;   // greater temperature root must be less than this
 
   // Get spin of black hole
+  bondi.meridional = pmbp->pcoord->axisymmetric;
   bondi.spin = pmbp->pcoord->coord_data.bh_spin;
 
   // Get excision parameters
@@ -143,6 +151,8 @@ void ProblemGenerator::BondiAccretion(ParameterInput *pin, const bool restart) {
   bondi.c1 = pow(t_crit, bondi.n_adi) * u_crit * SQR(bondi.r_crit);  // (HSW 68)
   bondi.c2 = (SQR(1.0 + (bondi.n_adi+1.0) * t_crit)
               * (1.0 - 3.0/(2.0*bondi.r_crit)));                     // (HSW 69)
+
+  if (restart) return;
 
   // capture variables for the kernel
   auto &indcs = pmy_mesh_->mb_indcs;
@@ -265,15 +275,31 @@ static void ComputePrimitiveSingle(Real x1v, Real x2v, Real x3v, CoordData coord
                                    struct bondi_pgen pgen,
                                    Real& rho, Real& pgas,
                                    Real& uu1, Real& uu2, Real& uu3) {
-  // Calculate Boyer-Lindquist coordinates of cell
   Real r, theta, phi;
-  GetBoyerLindquistCoordinates(pgen, x1v, x2v, x3v, &r, &theta, &phi);
+  if (pgen.meridional) {
+    r = BoyerLindquistRadius(x1v, x2v, x3v, false, 0.0);
+    if (r <= coord.rexcise) {
+      rho = pgen.dexcise;
+      pgas = pgen.pexcise;
+      uu1 = uu2 = uu3 = 0.0;
+      return;
+    }
+  } else {
+    GetBoyerLindquistCoordinates(pgen, x1v, x2v, x3v, &r, &theta, &phi);
+  }
 
-  // Compute primitive in BL coordinates, transform to Cartesian KS
+  // Compute primitive in BL coordinates, transform to the mesh chart
   Real my_rho, my_pgas, my_ur;
   CalculatePrimitives(pgen, r, &my_rho, &my_pgas, &my_ur);
   Real u0(0.0), u1(0.0), u2(0.0), u3(0.0);
-  TransformVector(pgen, my_ur, 0.0, 0.0, x1v, x2v, x3v, &u1, &u2, &u3);
+  if (pgen.meridional) {
+    // Mesh radius differs from r_BL by at most a constant, so dr_mesh/dtau = u^r.
+    const Real radial = my_ur/sqrt(SQR(x1v) + SQR(x2v));
+    u1 = radial*x1v;
+    u2 = radial*x2v;
+  } else {
+    TransformVector(pgen, my_ur, 0.0, 0.0, x1v, x2v, x3v, &u1, &u2, &u3);
+  }
 
   Real glower[4][4], gupper[4][4];
   ComputeMetricAndInverse(x1v,x2v,x3v, coord.is_minkowski, coord.bh_spin, glower, gupper);
@@ -283,7 +309,9 @@ static void ComputePrimitiveSingle(Real x1v, Real x2v, Real x3v, CoordData coord
            + glower[3][3]*u3*u3;
   Real gammasq = 1.0 + tmp;
   Real b = glower[0][1]*u1 + glower[0][2]*u2 + glower[0][3]*u3;
-  u0 = (-b - sqrt(fmax(SQR(b) - glower[0][0]*gammasq, 0.0)))/glower[0][0];
+  const Real root = sqrt(fmax(SQR(b) - glower[0][0]*gammasq, 0.0));
+  // Rationalized future-directed root stays regular at the Schwarzschild horizon.
+  u0 = pgen.meridional ? gammasq/(root-b) : (-b-root)/glower[0][0];
 
   if (r > 1.0) {
     rho = my_rho;
@@ -647,6 +675,7 @@ void FixedBondiInflow(Mesh *pm) {
     pm->pmb_pack->phydro->peos->PrimToCons(w0_,u0_,0,(n1-1),js-ng,js-1,0,(n3-1));
     pm->pmb_pack->phydro->peos->PrimToCons(w0_,u0_,0,(n1-1),je+1,je+ng,0,(n3-1));
 
+    if (!pm->three_d) return;  // No x3 ghost zones on a meridional slice.
     pm->pmb_pack->phydro->peos->ConsToPrim(u0_,w0_,false,0,(n1-1),0,(n2-1),ks-ng,ks-1);
     pm->pmb_pack->phydro->peos->ConsToPrim(u0_,w0_,false,0,(n1-1),0,(n2-1),ke+1,ke+ng);
   }

@@ -1,0 +1,51 @@
+# Stationary Schwarzschild accretion on an (x,R) half-plane.
+<job>
+basename = bondi_axisymmetric
+
+<mesh>
+nghost = 4
+nx1 = 32
+x1min = -8.0
+x1max = 8.0
+ix1_bc = user
+ox1_bc = user
+nx2 = 16
+x2min = 0.0
+x2max = 8.0
+ix2_bc = reflect
+ox2_bc = user
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+
+<coord>
+general_rel = true
+axisymmetric = true
+a = 0.0
+excise = true
+dexcise = 1.0e-8
+pexcise = 3.33e-13
+
+<time>
+evolution = dynamic
+integrator = rk2
+cfl_number = 0.3
+nlim = -1
+tlim = 2.0
+ndiag = 100
+
+<hydro>
+eos = ideal
+reconstruct = plm
+rsolver = hlle
+gamma = 1.3333333333333333
+fofc = true
+
+<problem>
+pgen_name = gr_bondi
+k_adi = 1.0
+r_crit = 8.0

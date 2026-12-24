@@ -14,6 +14,7 @@ AthenaK is targeting challenging problems that require exascale resources, and a
 - Non-relativistic (Newtonian) hydrodynamics and MHD
 - Special relativistic (SR) hydrodynamics and MHD
 - General relativistic (GR) hydrodynamics and MHD in stationary spacetimes
+- [Axisymmetric GR hydrodynamics](inputs/grhydro/axisymmetric.md) for meridional flow in Schwarzschild or flat spacetime
 - Numerical relativity solver using the Z4c formalism
 - GR hydrodynamics and MHD in dynamical spacetimes
 - Relativistic radiation transport via direct solution of the transfer equation

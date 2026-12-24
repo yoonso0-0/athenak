@@ -11,6 +11,8 @@
 #include <iostream>
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/coordinates.hpp"
 #include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
@@ -43,6 +45,8 @@ TaskStatus MeshBoundaryValuesCC::PackAndSendFluxCC(DvceFaceFld5D<Real> &flx) {
   auto &sbuf = sendbuf;
   auto &rbuf = recvbuf;
   auto &one_d = pmy_pack->pmesh->one_d;
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
+  auto &sizes = pmy_pack->pmb->mb_size;
   auto &two_d = pmy_pack->pmesh->two_d;
 
   // Outer loop over (# of MeshBlocks)*(# of neighbors)*(# of variables)
@@ -86,6 +90,9 @@ TaskStatus MeshBoundaryValuesCC::PackAndSendFluxCC(DvceFaceFld5D<Real> &flx) {
           Real rflx;
           if (one_d) {
             rflx = flx.x1f(m,v,0,0,fi);
+          } else if (cylindrical) {
+            rflx = axisymmetric::Average(sizes.d_view(m), fj-cjs,
+                                         flx.x1f(m,v,0,fj,fi), flx.x1f(m,v,0,fj+1,fi));
           } else if (two_d) {
             rflx = 0.5*(flx.x1f(m,v,0,fj,fi) + flx.x1f(m,v,0,fj+1,fi));
           } else {

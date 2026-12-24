@@ -7,6 +7,7 @@
 //! \brief Implements functions for first-order flux correction (FOFC) algorithm.
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "mesh/mesh.hpp"
 #include "driver/driver.hpp"
 #include "coordinates/coordinates.hpp"
@@ -33,6 +34,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   int js = indcs.js, je = indcs.je, nx2 = indcs.nx2;
   int ks = indcs.ks, ke = indcs.ke, nx3 = indcs.nx3;
 
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
 
@@ -67,7 +69,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       // Estimate conserved variables
       for (int n=0; n<nhyd_; ++n) {
         Real divf = dtodx1*(flx1(m,n,k,j,i+1) - flx1(m,n,k,j,i));
-        if (multi_d) {
+        if (cylindrical) {
+          divf += dtodx2*axisymmetric::FluxDifference(
+              size.d_view(m), j-js, flx2(m,n,k,j,i), flx2(m,n,k,j+1,i));
+        } else if (multi_d) {
           divf += dtodx2*(flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i));
         }
         if (three_d) {
@@ -77,6 +82,9 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       }
     });
 
+    if (cylindrical) {
+      pmy_pack->pcoord->CoordSrcTerms(w0, peos->eos_data, beta_dt, utest_, 1);
+    }
     // Test whether conversion to primitives requires floors
     // Note b0 and w0 passed to function, but not used/changed.
     peos->ConsToPrim(utest_, w0, true, il, iu, jl, ju, kl, ku);

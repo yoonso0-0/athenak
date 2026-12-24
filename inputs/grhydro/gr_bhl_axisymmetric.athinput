@@ -1,0 +1,95 @@
+# cmake -DPROBLEM=gr_bhl. Units G = c = M_BH = 1.
+# Wind from +x1. The x2 coordinate is cylindrical radius about x1.
+# Histories integrate over the full azimuth. The x3 extent is a placeholder.
+
+<job>
+basename = gr_bhl_axisymmetric
+
+<mesh>
+nghost = 4        # Even for SMR; PLM with FOFC requires at least 3
+nx1 = 32
+x1min = -32.0
+x1max = 32.0
+ix1_bc = user
+ox1_bc = user
+nx2 = 16
+x2min = 0.0
+x2max = 32.0
+ix2_bc = reflect
+ox2_bc = user
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+
+<meshblock>
+nx1 = 8
+nx2 = 8
+nx3 = 1  # retained for vis/python/bin_convert.py
+
+<mesh_refinement>
+refinement = static
+
+<refined_region1>
+level = 3
+x1min = -0.1
+x1max = 0.1
+x2min = 0.0
+x2max = 0.1
+
+<time>
+evolution = dynamic
+integrator = rk2
+cfl_number = 0.3
+nlim = -1
+tlim = 1000.0
+ndiag = 100
+
+<coord>
+general_rel = true
+axisymmetric = true
+a = 0.0
+excise = true
+# r_excise and flux_excise_r default to r_BL = M (KS and harmonic-sliced KS) or
+# r_BL = M + R_+/2, R_+ = sqrt(M^2-a^2) (Cartesian harmonic)
+dexcise = 1.0e-8
+pexcise = 3.33e-11
+
+<hydro>
+eos = ideal
+reconstruct = plm
+rsolver = hlle
+gamma = 1.3333333333333333
+dfloor = 1.0e-8
+pfloor = 3.33e-11
+gamma_max = 20.0
+fofc = true
+nscalars = 0
+
+<problem>
+rho_inf = 1.0
+v_inf = 0.2
+wind_inclination = 0.0
+cs_inf = 0.05
+user_hist = true
+flux_nlev = 10
+flux_ninterp = 2  # bilinear interpolation avoids overshoot at the initial cavity
+flux_radii = 4, 8, 16, 24  # flux0 is always the outer horizon
+volume_radii = 4, 8, 16, 24
+# volume_rmin defaults to the outer horizon; volumes are cumulative shells.
+# volume_integral_rmax optionally caps all volume_radii.
+
+<output1>
+file_type = hst
+data_format = %24.16e
+dt = 10.0
+user_hist_only = true
+
+<output2>
+file_type = bin
+variable = hydro_w
+id = meridian
+dt = 10.0
+
+<output3>
+file_type = rst
+dt = 100.0

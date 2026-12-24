@@ -22,6 +22,9 @@
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/coordinates.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/cell_locations.hpp"
 #include "outputs.hpp"
 
 //----------------------------------------------------------------------------------------
@@ -119,6 +122,7 @@ void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
   }
 
   // capture class variables for kernel
+  const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
   auto &u0_ = pm->pmb_pack->phydro->u0;
   auto &size = pm->pmb_pack->pmb->mb_size;
   int &nhist_ = pdata->nhist;
@@ -144,6 +148,10 @@ void HistoryOutput::LoadHydroHistoryData(HistoryData *pdata, Mesh *pm) {
 
     Real vol = size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
 
+    if (cylindrical) {
+      const auto &s = size.d_view(m);
+      vol = axisymmetric::RingVolume(s, CellCenterX(j-js,nx2,s.x2min,s.x2max));
+    }
     // Hydro conserved variables:
     array_sum::GlobalSum hvars;
     hvars.the_array[IDN] = vol*u0_(m,IDN,k,j,i);

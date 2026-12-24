@@ -19,6 +19,8 @@
 #include <utility>   // pair
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/coordinates.hpp"
 #include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh.hpp"
@@ -1252,10 +1254,16 @@ void MeshRefinement::RestrictCC(DvceArray5D<Real> &u, DvceArray5D<Real> &cu,
     });
   // restrict in 2D
   } else if (pmy_mesh->two_d) {
+    const bool cylindrical = pmy_mesh->pmb_pack->pcoord->axisymmetric;
+    auto &size = pmy_mesh->pmb_pack->pmb->mb_size;
     par_for("restrictCC-2D",DevExeSpace(), 0,nmb-1, 0,nvar-1, cjs,cje, cis,cie,
     KOKKOS_LAMBDA(const int m, const int n, const int j, const int i) {
       int finei = 2*i - cis;  // correct when cis=is
       int finej = 2*j - cjs;  // correct when cjs=js
+      if (cylindrical) {
+        cu(m,n,cks,j,i) = axisymmetric::Restrict(u, size.d_view(m), m,n,finej,finei,cjs);
+        return;
+      }
       // diagonal pairs first: bitwise invariant under axis reflections (cf. 3D below)
       cu(m,n,cks,j,i) = 0.25*((u(m,n,cks,finej  ,finei) + u(m,n,cks,finej+1,finei+1))
                             + (u(m,n,cks,finej+1,finei) + u(m,n,cks,finej  ,finei+1)));
