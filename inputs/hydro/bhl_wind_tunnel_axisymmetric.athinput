@@ -74,6 +74,9 @@ dens_inf = 1.0
 v_inf = 2.0
 a_inf = 1.0
 user_hist = true
+flux_radii = 0.25, 0.5
+flux_ntheta = 128    # equal polar-angle intervals from +x1 to -x1
+flux_ninterp = 2     # bilinear interpolation on the slice
 volume_radii = 0.25, 0.5
 domain_hist = true
 

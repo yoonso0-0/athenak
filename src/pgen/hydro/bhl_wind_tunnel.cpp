@@ -47,8 +47,8 @@
 //! SphericalFluxHistory for how close a flux sphere may be to the mask. On a
 //! mesh covering x2 >= 0 and/or x3 >= 0 behind reflecting faces at 0, all are
 //! full-domain values; the second header line records the mirror factor.
-//! In axisymmetry each cell represents a full ring, so the mirror factor
-//! is one. Flux histories require a 3D mesh.
+//! In axisymmetry each cell and arc node represents a full ring, so the
+//! mirror factor is one and both transverse momentum fluxes vanish.
 //!
 //! References: Hoyle & Lyttleton 1939, PCPS, 35, 405; Bondi & Hoyle 1944,
 //! MNRAS, 104, 273; Edgar 2004, NewAR, 48, 843.
@@ -61,6 +61,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "athena.hpp"
@@ -113,7 +114,7 @@ struct HistoryFile {
   enum class Kind { flux, volume, domain };
   Kind kind;
   std::string tag; // written to <basename>.user.<tag>.hst
-  int grid;        // flux: index into ProblemGenerator::spherical_grids
+  int grid;        // flux: index into the active surface grid vector
   Real rout;       // volume: outer radius; the inner one is the mask radius
 };
 std::vector<HistoryFile> history_files;
@@ -284,14 +285,17 @@ void FixedWindBoundary(Mesh *pm) {
 //! x2 = 0 and/or x3 = 0, the part of the sphere outside the mesh is sampled at
 //! the mirror image points and the fluxes are those of the full sphere.
 //!
-//! The primitives are interpolated with SphericalGrid's Lagrange stencil, which
+//! The primitives are interpolated with a Lagrange stencil, which
 //! reaches flux_ninterp/2 cells inward along each axis, i.e. up to about
-//! (flux_ninterp/2)*sqrt(3)*dx toward the origin. A sphere closer than that to
+//! (flux_ninterp/2)*sqrt(ndim)*dx toward the origin. A sphere closer than that to
 //! the mask surface reads masked cells. With the default flux_ninterp =
-//! 2*nghost = 6 the polynomial also rings across the mask surface and across
-//! shocks, with alternating sign; flux_ninterp = 2 (trilinear) is monotone.
+//! 2*nghost the polynomial also rings across the mask surface and across
+//! shocks, with alternating sign; flux_ninterp = 2 is monotone.
 
-void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, SphericalGrid *grid) {
+template <typename Grid>
+void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, Grid *grid) {
+  constexpr bool cylindrical = std::is_same_v<Grid, MeridionalGrid>;
+  pdata->header_params.emplace_back("radius", grid->radius);
   auto *phydro = pm->pmb_pack->phydro;
   const auto &eos = phydro->peos->eos_data;
   const int nhydro = phydro->nhydro;
@@ -313,35 +317,50 @@ void SphericalFluxHistory(HistoryData *pdata, Mesh *pm, SphericalGrid *grid) {
 
   // Each rank interpolates onto the angles it owns and zeros the rest; the
   // history output then sums over ranks.
-  grid->InterpolateToSphere(nhydro + nscalars, phydro->w0);
+  if constexpr (cylindrical) {
+    pdata->header_params.emplace_back("nangles", grid->nangles);
+    grid->InterpolateToArc(nhydro + nscalars, phydro->w0);
+  } else {
+    grid->InterpolateToSphere(nhydro + nscalars, phydro->w0);
+  }
   const Real r = grid->radius;
   auto &flux = pdata->hdata;
   std::fill_n(flux, NHISTORY_VARIABLES, 0.0);
   for (int n = 0; n < grid->nangles; ++n) {
-    const Real theta = grid->polar_pos.h_view(n, 0);
-    const Real phi = grid->polar_pos.h_view(n, 1);
-    const Real rhat[3] = {sin(theta) * cos(phi), sin(theta) * sin(phi),
-                          cos(theta)};
     const Real dens = grid->interp_vals.h_view(n, IDN);
     Real vel[3] = {grid->interp_vals.h_view(n, IVX),
                    grid->interp_vals.h_view(n, IVY),
                    grid->interp_vals.h_view(n, IVZ)};
-    // For a point outside the simulated domain, interpolation used its mirror
-    // image. Restore the velocity component normal to each reflection plane.
-    for (int d = 0; d < 3; ++d) {
-      if (symmetry_fold[d] * rhat[d] < 0.0)
-        vel[d] = -vel[d];
+    Real rhat[3], domega;
+    if constexpr (cylindrical) {
+      rhat[0] = grid->interp_coord(n, 0) / r;
+      rhat[1] = grid->interp_coord(n, 1) / r;
+      rhat[2] = 0.0;
+      domega = grid->solid_angles(n);
+    } else {
+      const Real theta = grid->polar_pos.h_view(n, 0);
+      const Real phi = grid->polar_pos.h_view(n, 1);
+      rhat[0] = sin(theta) * cos(phi);
+      rhat[1] = sin(theta) * sin(phi);
+      rhat[2] = cos(theta);
+      domega = grid->solid_angles.h_view(n);
+      // Restore the normal velocity for points sampled at a mirror image.
+      for (int d = 0; d < 3; ++d) {
+        if (symmetry_fold[d] * rhat[d] < 0.0)
+          vel[d] = -vel[d];
+      }
     }
     const Real eint = eos.is_ideal ? grid->interp_vals.h_view(n, IEN) : 0.0;
     const Real pres =
         eos.is_ideal ? eos.IdealGasPressure(eint) : dens * SQR(eos.iso_cs);
     const Real vr = vel[0] * rhat[0] + vel[1] * rhat[1] + vel[2] * rhat[2];
-    const Real dA = SQR(r) * grid->solid_angles.h_view(n);
+    const Real dA = SQR(r) * domega;
     const Real dm_dt = dens * vr * dA;
     flux[0] += dm_dt;
     if (nscalars > 0)
       flux[1] += dens * grid->interp_vals.h_view(n, nhydro) * vr * dA;
-    for (int d = 0; d < 3; ++d) {
+    // Only the axial component survives integration around a full ring.
+    for (int d = 0; d < (cylindrical ? 1 : 3); ++d) {
       flux[pflux_index + d] += (dens * vel[d] * vr + pres * rhat[d]) * dA;
     }
     const Real v2 = SQR(vel[0]) + SQR(vel[1]) + SQR(vel[2]);
@@ -559,9 +578,10 @@ void BHLUserHistory(HistoryData *pdata, Mesh *pm) {
   pdata->header_params.clear();
   switch (file.kind) {
   case HistoryFile::Kind::flux: {
-    SphericalGrid *grid = pm->pgen->spherical_grids[file.grid].get();
-    pdata->header_params.emplace_back("radius", grid->radius);
-    SphericalFluxHistory(pdata, pm, grid);
+    if (pm->pmb_pack->pcoord->axisymmetric)
+      SphericalFluxHistory(pdata, pm, pm->pgen->meridional_grids[file.grid].get());
+    else
+      SphericalFluxHistory(pdata, pm, pm->pgen->spherical_grids[file.grid].get());
     break;
   }
   case HistoryFile::Kind::volume:
@@ -583,8 +603,9 @@ void BHLUserHistory(HistoryData *pdata, Mesh *pm) {
 //! \brief Startup summary on rank 0: the upstream flow, the mask wind, the
 //! passive scalar, the accretion rate estimates, and the user history files.
 
+template <typename Grid>
 void PrintSetup(hydro::Hydro *phydro,
-                const std::vector<std::unique_ptr<SphericalGrid>> &grids) {
+                const std::vector<std::unique_ptr<Grid>> &grids) {
   auto &eos = phydro->peos->eos_data;
   const WindTunnelData &p = wind_tunnel;
   std::cout << std::endl
@@ -654,8 +675,10 @@ void PrintSetup(hydro::Hydro *phydro,
       std::cout << "- " << file.tag << ": ";
       switch (file.kind) {
       case HistoryFile::Kind::flux:
-        std::cout << "r = " << grids[file.grid]->radius << " ("
-                  << grids[file.grid]->ninterp << "-point interpolation)";
+        std::cout << "r = " << grids[file.grid]->radius << " (";
+        if constexpr (std::is_same_v<Grid, MeridionalGrid>)
+          std::cout << grids[file.grid]->nangles << " rings, ";
+        std::cout << grids[file.grid]->ninterp << "-point interpolation)";
         break;
       case HistoryFile::Kind::volume:
         std::cout << phydro->sphere_mask_radius << " <= r < " << file.rout;
@@ -807,14 +830,19 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
     history_files.clear();
     if (has_flux) {
-      if (cylindrical)
-        Fatal("<problem>/flux_radii requires a 3D mesh");
       // geodesic grid level of the flux spheres: 10*nlev^2 + 2 points each
       const int flux_nlev = pin->GetOrAddInteger("problem", "flux_nlev", 5);
       if (flux_nlev < 1)
         Fatal("<problem>/flux_nlev must be at least 1");
-      // interpolation points per dimension (see SphericalFluxHistory); -1
-      // selects the SphericalGrid default, 2*nghost
+      int ntheta = 0;
+      if (cylindrical) {
+        if (flux_nlev > std::numeric_limits<int>::max() / 16)
+          Fatal("flux_nlev is too large to derive flux_ntheta");
+        ntheta = pin->GetOrAddInteger("problem", "flux_ntheta", 16 * flux_nlev);
+        if (ntheta < 2)
+          Fatal("<problem>/flux_ntheta must be at least 2");
+      }
+      // Interpolation points per dimension. -1 selects 2*nghost.
       const int flux_ninterp =
           pin->GetOrAddInteger("problem", "flux_ninterp", -1);
       const std::vector<Real> flux_radii = ParseRadii(pin, "flux_radii");
@@ -827,12 +855,17 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
               "boundary (only a reflecting face at x2 = 0 or x3 = 0 counts as "
               "a symmetry plane)");
         }
-        spherical_grids.push_back(std::make_unique<SphericalGrid>(
-            pmbp, flux_nlev, flux_radii[n], flux_ninterp));
-        spherical_grids.back()->FoldInterpolationCoordinates(symmetry_fold);
+        if (cylindrical) {
+          meridional_grids.push_back(std::make_unique<MeridionalGrid>(
+              pmbp, ntheta, flux_radii[n], flux_ninterp));
+        } else {
+          spherical_grids.push_back(std::make_unique<SphericalGrid>(
+              pmbp, flux_nlev, flux_radii[n], flux_ninterp));
+          spherical_grids.back()->FoldInterpolationCoordinates(symmetry_fold);
+        }
         history_files.push_back(
             {HistoryFile::Kind::flux, "flux" + std::to_string(n),
-             static_cast<int>(spherical_grids.size()) - 1, 0.0});
+             static_cast<int>(n), 0.0});
       }
     }
 
@@ -860,8 +893,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     user_hist_func = BHLUserHistory;
   }
 
-  if (global_variable::my_rank == 0)
-    PrintSetup(phydro, spherical_grids);
+  if (global_variable::my_rank == 0) {
+    if (cylindrical)
+      PrintSetup(phydro, meridional_grids);
+    else
+      PrintSetup(phydro, spherical_grids);
+  }
 
   if (restart)
     return;

@@ -60,13 +60,24 @@ The standard hydro history includes masked cells and records integrated
 radial momentum as `2-mom`. BHL shell and domain histories exclude mask
 cells by center position. Their symmetry factor is one.
 
+For each `problem/flux_radii` entry, the half-circle grid samples
+$(x,R)=r(\cos\theta_i,\sin\theta_i)$ at
+$\theta_i=(i+1/2)\pi/N$, measured from $+x_1$. Each node represents the
+full ring of area $4\pi r^2\sin\theta_i\sin[\pi/(2N)]$.
+Set `flux_ntheta` to $N\ge 2$ (default `16 * flux_nlev`, normally 80).
+The example uses 128 bins and `flux_ninterp = 2` for bilinear interpolation.
+Keep the stencil clear of the mask. The default width is `2 * nghost`.
+Positive `mflux` means outflow. The axial momentum flux includes pressure,
+and the Cartesian transverse fluxes `pflux2` and `pflux3` vanish by symmetry.
+
 ## Regression checks
 
 Run the built-in tests from `tst` with the default double-precision executable
-at `./athena`.
+at `./athena`. Run the wind tunnel tests from the BHL build directory.
 
 ```sh
 (cd tst && python3 -m pytest -q test_suite/nr/test_nr_axisymmetric_cpu.py)
+(cd build-bhl && python3 -m pytest -q ../tst/test_suite/nr/test_nr_bhl_axisymmetric.py)
 ```
 
 The built-in tests check uniform flow, a closed radial shock with two levels
@@ -80,3 +91,17 @@ were
 | 64 × 32 | 0.0060458 | 0.0086376 |
 | 128 × 64 | 0.0029489 | 0.0036587 |
 | 256 × 128 | 0.0010689 | 0.0010874 |
+
+For the 3D comparison use the wind tunnel example with axisymmetry disabled.
+Give both transverse directions 64 cells on $[-1,1]$, outflow faces, and
+16 cells per block. Refine $[-0.49,0.49]^3$ by one level. Replace
+`flux_ntheta` with `flux_nlev = 16`. Both runs use a finest spacing of
+$1/64$ and finish at $t=0.1$.
+
+| Radius | Slice mflux | 3D mflux | Slice pflux1 | 3D pflux1 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.25 | -0.868980 | -0.867867 | -2.214446 | -2.212691 |
+| 0.50 | -1.177176 | -1.176851 | -3.084399 | -3.083510 |
+
+This compares the early transient on common spheres. The outer domains
+are a cylinder and a rectangular box, so their domain totals differ.
