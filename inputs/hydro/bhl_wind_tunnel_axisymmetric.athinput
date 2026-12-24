@@ -1,0 +1,88 @@
+# Build with -DPROBLEM=hydro/bhl_wind_tunnel.
+# Mach-2 wind along +x1, GM=1, R_B=0.4. The radial coordinate is x2.
+# The spherical mask holds gas at rest. Set vel_r>0 for a tagged outflow.
+
+<job>
+basename = BHLAxisymmetric
+
+<mesh>
+nghost = 4
+nx1 = 128
+x1min = -1.0
+x1max = 3.0
+ix1_bc = user
+ox1_bc = outflow
+nx2 = 32
+x2min = 0.0
+x2max = 1.0
+ix2_bc = reflect
+ox2_bc = outflow
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+nx3 = 1  # retained for vis/python/bin_convert.py
+
+<mesh_refinement>
+refinement = static
+
+<refined_region1>
+level = 1
+x1min = -0.49
+x1max = 0.49
+x2min = 0.0
+x2max = 0.49
+
+<coord>
+axisymmetric = true
+
+<time>
+evolution = dynamic
+integrator = rk2
+cfl_number = 0.3
+nlim = -1
+tlim = 4.0
+ndiag = 200
+
+<hydro>
+eos = ideal
+gamma = 1.6666666666666667
+reconstruct = ppm4
+rsolver = hllc
+fofc = true
+nscalars = 1
+
+<hydro_srcterms>
+point_particle_gravity_at_center = true
+point_particle_gm = 1.0
+gravity_softening_length = 0.1
+
+<sphere_mask>
+enabled = true
+radius = 0.1
+bc = spherical_wind
+vel_r = 0.0
+dens = 1.0
+eint = 0.9
+scalar = 1.0
+
+<problem>
+dens_inf = 1.0
+v_inf = 2.0
+a_inf = 1.0
+user_hist = true
+volume_radii = 0.25, 0.5
+domain_hist = true
+
+<output1>
+file_type = hst
+data_format = %24.16e
+dt = 0.05
+
+<output2>
+file_type = bin
+variable = hydro_w
+dt = 0.2

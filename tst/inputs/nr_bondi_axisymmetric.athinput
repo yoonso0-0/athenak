@@ -1,0 +1,48 @@
+# Newtonian spherical accretion, sonic radius 0.25 for gamma = 4/3.
+<job>
+basename = bondi_axisymmetric
+
+<mesh>
+nghost = 3
+nx1 = 64
+x1min = -1.0
+x1max = 1.0
+ix1_bc = user
+ox1_bc = user
+nx2 = 32
+x2min = 0.0
+x2max = 1.0
+ix2_bc = reflect
+ox2_bc = user
+nx3 = 1
+x3min = -0.5
+x3max = 0.5
+
+<coord>
+axisymmetric = true
+
+<time>
+evolution = dynamic
+integrator = rk2
+cfl_number = 0.3
+nlim = -1
+tlim = 0.1
+ndiag = 100
+
+<hydro>
+eos = ideal
+gamma = 1.3333333333333333
+reconstruct = ppm4
+rsolver = hllc
+
+<hydro_srcterms>
+point_particle_gravity_at_center = true
+gravity_softening_length = 0.1
+
+<sphere_mask>
+enabled = true
+radius = 0.1
+bc = spherical_wind
+
+<problem>
+pgen_name = newtonian_bondi

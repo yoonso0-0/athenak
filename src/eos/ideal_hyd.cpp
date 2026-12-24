@@ -7,6 +7,7 @@
 //! \brief derived class that implements ideal gas EOS in nonrelativistic hydro
 
 #include "athena.hpp"
+#include "coordinates/coordinates.hpp"
 #include "hydro/hydro.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_hyd.hpp"
@@ -30,6 +31,7 @@ void IdealHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
                             const bool only_testfloors,
                             const int il, const int iu, const int jl, const int ju,
                             const int kl, const int ku) {
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
   int &nmb = pmy_pack->nmb_thispack;
@@ -56,7 +58,8 @@ void IdealHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
     u.d  = cons(m,IDN,k,j,i);
     u.mx = cons(m,IM1,k,j,i);
     u.my = cons(m,IM2,k,j,i);
-    u.mz = cons(m,IM3,k,j,i);
+    u.mz = cylindrical ? 0.0 : cons(m,IM3,k,j,i);
+    if (cylindrical && !only_testfloors) cons(m,IM3,k,j,i) = 0.0;
     u.e  = cons(m,IEN,k,j,i);
 
     // call c2p function
@@ -122,6 +125,7 @@ void IdealHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &prim,
 void IdealHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &cons,
                             const int il, const int iu, const int jl, const int ju,
                             const int kl, const int ku) {
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
   int &nmb = pmy_pack->nmb_thispack;
@@ -133,7 +137,7 @@ void IdealHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &co
     w.d  = prim(m,IDN,k,j,i);
     w.vx = prim(m,IVX,k,j,i);
     w.vy = prim(m,IVY,k,j,i);
-    w.vz = prim(m,IVZ,k,j,i);
+    w.vz = cylindrical ? 0.0 : prim(m,IVZ,k,j,i);
     w.e  = prim(m,IEN,k,j,i);
 
     // call p2c function

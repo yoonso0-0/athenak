@@ -13,6 +13,8 @@
 #include <iomanip>    // std::setprecision()
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/coordinates.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/nghbr_index.hpp"
@@ -386,6 +388,8 @@ void MeshBoundaryValuesCC::FillCoarseInBndryCC(DvceArray5D<Real> &a,
   auto& restrict_4th = pmy_pack->pmesh->pmr->weights.restrict_4th;
   auto& restrict_4th_edge = pmy_pack->pmesh->pmr->weights.restrict_4th_edge;
 
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
+  auto &sizes = pmy_pack->pmb->mb_size;
   // Restrict data into coarse array in any boundary filled with data from the same
   // level.  This ensures data in the coarse array at corners where one direction is a
   // coarser level and the other the same level is filled properly.
@@ -433,7 +437,10 @@ void MeshBoundaryValuesCC::FillCoarseInBndryCC(DvceArray5D<Real> &a,
           int finek = (k - indcs.cks)*2 + indcs.ks;
 
           // restrict in 2D
-          if (!(three_d)) {
+          if (cylindrical) {
+            ca(m,v,kl,j,i) = axisymmetric::Restrict(
+                a, sizes.d_view(m), m,v,finej,finei,indcs.js);
+          } else if (!(three_d)) {
             // diagonal pairing; see MeshRefinement::RestrictCC()
             ca(m,v,kl,j,i) = 0.25*((a(m,v,kl,finej  ,finei) + a(m,v,kl,finej+1,finei+1))
                                  + (a(m,v,kl,finej+1,finei) + a(m,v,kl,finej  ,finei+1)));

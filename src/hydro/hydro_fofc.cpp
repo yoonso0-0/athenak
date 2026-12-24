@@ -7,6 +7,7 @@
 //! \brief Implements functions for first-order flux correction (FOFC) algorithm.
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "mesh/mesh.hpp"
 #include "driver/driver.hpp"
 #include "coordinates/coordinates.hpp"
@@ -33,6 +34,7 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   int js = indcs.js, je = indcs.je, nx2 = indcs.nx2;
   int ks = indcs.ks, ke = indcs.ke, nx3 = indcs.nx3;
 
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
 
@@ -42,12 +44,17 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto flx3 = uflx.x3f;
   auto &size = pmy_pack->pmb->mb_size;
 
+  const int nhyd_ = nhydro;
+  // Keep the wind tracer upwinded with the corrected mass flux on both
+  // meridional faces. Leave the Cartesian correction path unchanged.
+  const int nvars = nhydro + (cylindrical ? nscalars : 0);
+  auto &w0_ = w0;
+  auto &eos = peos->eos_data;
   if (use_fofc) {
     Real &gam0 = pdriver->gam0[stage-1];
     Real &gam1 = pdriver->gam1[stage-1];
     Real beta_dt = (pdriver->beta[stage-1])*(pmy_pack->pmesh->dt);
 
-    int &nhyd_ = nhydro;
     auto &u0_ = u0;
     auto &u1_ = u1;
     auto &utest_ = utest;
@@ -67,7 +74,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       // Estimate conserved variables
       for (int n=0; n<nhyd_; ++n) {
         Real divf = dtodx1*(flx1(m,n,k,j,i+1) - flx1(m,n,k,j,i));
-        if (multi_d) {
+        if (cylindrical) {
+          divf += dtodx2*axisymmetric::FluxDifference(
+              size.d_view(m), eos, w0_, flx2, m,n,j,i,js);
+        } else if (multi_d) {
           divf += dtodx2*(flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i));
         }
         if (three_d) {
@@ -85,12 +95,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
   auto &coord = pmy_pack->pcoord->coord_data;
   bool &is_sr = pmy_pack->pcoord->is_special_relativistic;
   bool &is_gr = pmy_pack->pcoord->is_general_relativistic;
-  auto &eos = peos->eos_data;
   auto &use_fofc_ = use_fofc;
   auto &fofc_ = fofc;
   auto &use_excise = pmy_pack->pcoord->coord_data.bh_excise;
   auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
-  auto &w0_ = w0;
 
   // Index bounds
   int il = is-1, iu = ie+1, jl = js, ju = je, kl = ks, ku = ke;
@@ -157,6 +165,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       flx1(m,IM2,k,j,i) = flux.my;
       flx1(m,IM3,k,j,i) = flux.mz;
       if (eos.is_ideal) {flx1(m,IEN,k,j,i) = flux.e;}
+      for (int n=nhyd_; n<nvars; ++n) {
+        const int up = flux.d >= 0.0 ? i-1 : i;
+        flx1(m,n,k,j,i) = flux.d*w0_(m,n,k,j,up);
+      }
 
       // replace x1-flux at i+1
       // load right state (left state just wi from above)
@@ -193,6 +205,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
       flx1(m,IM2,k,j,i+1) = flux.my;
       flx1(m,IM3,k,j,i+1) = flux.mz;
       if (eos.is_ideal) {flx1(m,IEN,k,j,i+1) = flux.e;}
+      for (int n=nhyd_; n<nvars; ++n) {
+        const int up = flux.d >= 0.0 ? i : i+1;
+        flx1(m,n,k,j,i+1) = flux.d*w0_(m,n,k,j,up);
+      }
 
       if (multi_d) {
         // replace x2-flux at j
@@ -238,6 +254,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j,i) = flux.my;
         flx2(m,IM1,k,j,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j,i) = flux.e;}
+        for (int n=nhyd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? j-1 : j;
+          flx2(m,n,k,j,i) = flux.d*w0_(m,n,k,up,i);
+        }
 
         // replace x2-flux at j+1
         // load left state, permutting components of vectors (just wj from above)
@@ -275,6 +295,10 @@ void Hydro::FOFC(Driver *pdriver, int stage) {
         flx2(m,IM3,k,j+1,i) = flux.my;
         flx2(m,IM1,k,j+1,i) = flux.mz;
         if (eos.is_ideal) {flx2(m,IEN,k,j+1,i) = flux.e;}
+        for (int n=nhyd_; n<nvars; ++n) {
+          const int up = flux.d >= 0.0 ? j : j+1;
+          flx2(m,n,k,j+1,i) = flux.d*w0_(m,n,k,up,i);
+        }
       }
 
       if (three_d) {

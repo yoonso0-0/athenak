@@ -57,6 +57,8 @@ class Coordinates {
   explicit Coordinates(ParameterInput *pin, MeshBlockPack *ppack);
   ~Coordinates() {}
 
+  bool axisymmetric = false;  // meridional (x1,R) half-plane with zero swirl
+
   // flags to denote relativistic dynamics in these coordinates
   bool is_special_relativistic = false;
   bool is_general_relativistic = false;

@@ -4,9 +4,9 @@
 // Licensed under the 3-clause BSD License (the "LICENSE")
 //========================================================================================
 //! \file newtonian_spherical.cpp
-//! \brief Steady, 3D Newtonian Bondi accretion and Parker wind test problems.
+//! \brief Steady Newtonian Bondi accretion and Parker wind test problems.
 //!
-//! Both solutions are initialized on a Cartesian mesh around the point mass supplied by
+//! Both solutions use a 3D or axisymmetric mesh around the point mass supplied by
 //! <hydro_srcterms>/point_particle_gravity_at_center, with GM = point_particle_gm > 0.
 //! A spherical mask replaces the singular central region and analytic states are
 //! imposed on every user boundary.
@@ -216,7 +216,7 @@ void FixedSphericalBoundary(Mesh *pm) {
   const int ng = indcs.ng;
   const int n1 = indcs.nx1 + 2*ng;
   const int n2 = indcs.nx2 + 2*ng;
-  const int n3 = indcs.nx3 + 2*ng;
+  const int n3 = pm->three_d ? indcs.nx3 + 2*ng : 1;
   const int nmb = pmbp->nmb_thispack;
   const int nhydro = phydro->nhydro;
   const int nscalars = phydro->nscalars;
@@ -265,6 +265,7 @@ void FixedSphericalBoundary(Mesh *pm) {
     }
   });
 
+  if (!pm->three_d) return;
   par_for("spherical_flow_bc_x3", DevExeSpace(), 0, nmb-1, 0, ng-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(int m, int g, int j, int i) {
     const Real x1 = CellCenterX(i-is, indcs.nx1, size.d_view(m).x1min,
@@ -305,8 +306,8 @@ void ProblemGenerator::NewtonianSphericalFlow(ParameterInput *pin, const bool re
       pmbp->pcoord->is_general_relativistic) {
     Fatal("Newtonian spherical flow cannot be used with relativistic coordinates");
   }
-  if (!pmy_mesh_->three_d) {
-    Fatal("Newtonian spherical flow requires a 3D Cartesian mesh");
+  if (!pmy_mesh_->three_d && !pmbp->pcoord->axisymmetric) {
+    Fatal("Newtonian spherical flow requires a 3D or axisymmetric mesh");
   }
   if (phydro->psrc == nullptr ||
       !phydro->psrc->point_particle_gravity_at_center) {

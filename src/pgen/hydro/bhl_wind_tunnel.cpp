@@ -28,8 +28,9 @@
 //! dens, and, for an ideal-gas EOS, either eint or mach = |vel_r|/cs_mask.
 //!
 //! Ideal and isothermal EOS are supported. For isothermal gas a_inf overrides
-//! <hydro>/iso_sound_speed. The mesh is 3D, or 2D for quick qualitative tests
-//! (still with the 3D 1/r potential, and without user histories). Faces
+//! <hydro>/iso_sound_speed. Use a 3D mesh or set <coord>/axisymmetric=true on
+//! the (x1,R) half-plane with a reflecting axis. Planar 2D tests use the same
+//! 1/r potential and have no user histories. Faces
 //! flagged 'user' are held at the upstream state, e.g. ix1_bc=user with
 //! ox1_bc=outflow.
 //!
@@ -38,7 +39,7 @@
 //! <sphere_mask>/scalar for bc=spherical_wind (set it to 1, so s is the mass
 //! fraction of wind material) and s = 0 for reflecting and non_slipping.
 //!
-//! User histories (<problem>/user_hist = true, 3D only), one file each:
+//! User histories (<problem>/user_hist = true, 3D or axisymmetric), one file each:
 //!   <basename>.user.flux<n>.hst  fluxes through r = <problem>/flux_radii[n]
 //!   <basename>.user.vol<n>.hst   integrals over r_mask <= r < volume_radii[n]
 //!   <basename>.user.domain.hst   integrals outside the mask (domain_hist=true)
@@ -46,6 +47,8 @@
 //! SphericalFluxHistory for how close a flux sphere may be to the mask. On a
 //! mesh covering x2 >= 0 and/or x3 >= 0 behind reflecting faces at 0, all are
 //! full-domain values; the second header line records the mirror factor.
+//! In axisymmetry each cell represents a full ring, so the mirror factor
+//! is one. Flux histories require a 3D mesh.
 //!
 //! References: Hoyle & Lyttleton 1939, PCPS, 35, 405; Bondi & Hoyle 1944,
 //! MNRAS, 104, 273; Edgar 2004, NewAR, 48, 843.
@@ -61,6 +64,7 @@
 #include <vector>
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/eos.hpp"
 #include "globals.hpp"
@@ -374,6 +378,7 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
   const int nhydro = phydro->nhydro;
   const bool has_scalar = phydro->nscalars > 0;
   const bool is_ideal = phydro->peos->eos_data.is_ideal;
+  const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
   auto &size = pm->pmb_pack->pmb->mb_size;
   auto &indcs = pm->mb_indcs;
   const int is = indcs.is, js = indcs.js, ks = indcs.ks;
@@ -406,12 +411,13 @@ void CellSums(Mesh *pm, const Real rin, const Real rout,
             hydro::SphereMaskCellCenter(i, 0, sz.x1min, sz.dx1, mx1min, mx1max);
         const Real x2 =
             hydro::SphereMaskCellCenter(j, 0, sz.x2min, sz.dx2, mx2min, mx2max);
-        const Real x3 =
+        const Real x3 = cylindrical ? 0.0 :
             hydro::SphereMaskCellCenter(k, 0, sz.x3min, sz.dx3, mx3min, mx3max);
         const Real r2 = x1 * x1 + x2 * x2 + x3 * x3;
         const Real r = sqrt(r2);
         if (r >= rin && r < rout) {
-          const Real vol = sz.dx1 * sz.dx2 * sz.dx3;
+          const Real vol = cylindrical ? axisymmetric::RingVolume(sz, x2)
+                                       : sz.dx1 * sz.dx2 * sz.dx3;
           const Real dens = u0(m, IDN, k + ks, j + js, i + is);
           const Real dm = vol * dens;
           sum.the_array[kMass] += dm;
@@ -684,7 +690,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Fatal("BHL wind tunnel cannot be used with relativistic coordinates");
   }
   if (!pmy_mesh_->multi_d) {
-    Fatal("BHL wind tunnel requires a 2D or 3D Cartesian mesh");
+    Fatal("BHL wind tunnel requires a 2D or 3D mesh");
   }
   if (!phydro->use_sphere_mask) {
     Fatal("BHL wind tunnel requires <sphere_mask>/enabled=true");
@@ -759,10 +765,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // Optional histories: flux<n> for spherical fluxes, vol<n> for the domain
   // integrals restricted by radius, and domain for totals outside the mask.
   // BHLUserHistory dispatches files in that order.
+  const bool cylindrical = pmbp->pcoord->axisymmetric;
   if (user_hist) {
-    if (!pmy_mesh_->three_d) {
-      Fatal("<problem>/user_hist (spherical and volume integrals) requires a "
-            "3D mesh");
+    if (!pmy_mesh_->three_d && !cylindrical) {
+      Fatal("<problem>/user_hist requires a 3D or axisymmetric mesh");
     }
     const bool has_flux = pin->DoesParameterExist("problem", "flux_radii");
     const bool has_volume = pin->DoesParameterExist("problem", "volume_radii");
@@ -779,8 +785,13 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     auto &msize = pmy_mesh_->mesh_size;
     const Real lo[3] = {msize.x1min, msize.x2min, msize.x3min};
     const Real hi[3] = {msize.x1max, msize.x2max, msize.x3max};
-    Real extent = std::numeric_limits<Real>::max();
+    // The half-plane covers all azimuths. Ignore the placeholder x3
+    // extent and do not count the reflecting axis as a mirror plane.
+    Real extent = cylindrical ? std::min({-lo[0], hi[0], hi[1]})
+                              : std::numeric_limits<Real>::max();
     for (int d = 0; d < 3; ++d) {
+      symmetry_fold[d] = 0;
+      if (cylindrical) continue;
       const bool transverse = (d > 0); // see symmetry_fold
       const bool fold_lo = transverse && lo[d] == 0.0 &&
                            pmy_mesh_->mesh_bcs[2 * d] == BoundaryFlag::reflect;
@@ -796,6 +807,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
     history_files.clear();
     if (has_flux) {
+      if (cylindrical)
+        Fatal("<problem>/flux_radii requires a 3D mesh");
       // geodesic grid level of the flux spheres: 10*nlev^2 + 2 points each
       const int flux_nlev = pin->GetOrAddInteger("problem", "flux_nlev", 5);
       if (flux_nlev < 1)

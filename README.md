@@ -12,6 +12,7 @@ Using Kokkos enables *performance-portability*.  AthenaK will run on any hardwar
 AthenaK is targeting challenging problems that require exascale resources, and as such it does not implement all of the features of Athena++.  Current code features are:
 - Block-based AMR with dynamical execution via a task list
 - Non-relativistic (Newtonian) hydrodynamics and MHD
+- [Axisymmetric Newtonian hydrodynamics and BHL wind tunnel](inputs/hydro/axisymmetric.md)
 - Special relativistic (SR) hydrodynamics and MHD
 - General relativistic (GR) hydrodynamics and MHD in stationary spacetimes
 - Numerical relativity solver using the Z4c formalism

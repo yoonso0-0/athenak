@@ -42,6 +42,30 @@ Coordinates::Coordinates(ParameterInput *pin, MeshBlockPack *ppack) :
     std::exit(EXIT_FAILURE);
   }
 
+  axisymmetric = pin->DoesParameterExist("coord","axisymmetric") &&
+                 pin->GetBoolean("coord","axisymmetric");
+  if (axisymmetric) {
+    const auto &mesh = *ppack->pmesh;
+    const auto &box = mesh.mesh_size;
+    if (!mesh.two_d || mesh.adaptive || box.x2min != 0.0 ||
+        mesh.mesh_bcs[BoundaryFace::inner_x2] != BoundaryFlag::reflect ||
+        box.x3min != -box.x3max) {
+      std::cerr << "Axisymmetric hydro requires a uniform or statically refined mesh "
+                << "with nx2>1, x2min=0, ix2_bc=reflect, nx3=1 and x3min=-x3max."
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!pin->DoesBlockExist("hydro") || is_special_relativistic ||
+        is_general_relativistic || is_dynamical_relativistic ||
+        pin->DoesBlockExist("mhd") || pin->DoesBlockExist("radiation") ||
+        pin->DoesBlockExist("gravity") || pin->DoesBlockExist("shearing_box") ||
+        pin->DoesBlockExist("turb_driving") || pin->DoesBlockExist("particles")) {
+      std::cerr << "Axisymmetry requires Newtonian hydro without MHD, radiation, "
+                << "self-gravity, shear, turbulent driving or particles." << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
   // Read properties of metric and excision from input file for GR.
   if (is_general_relativistic || is_dynamical_relativistic) {
     coord_data.is_minkowski = pin->GetOrAddBoolean("coord","minkowski",false);

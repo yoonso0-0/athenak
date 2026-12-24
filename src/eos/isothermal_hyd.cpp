@@ -7,6 +7,7 @@
 //! \brief derived class that implements isothermal EOS for nonrelativistic hydro
 
 #include "athena.hpp"
+#include "coordinates/coordinates.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "hydro/hydro.hpp"
@@ -67,6 +68,7 @@ void IsothermalHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &pri
                                  const bool only_testfloors,
                                  const int il, const int iu, const int jl, const int ju,
                                  const int kl, const int ku) {
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
   int &nmb = pmy_pack->nmb_thispack;
@@ -93,7 +95,8 @@ void IsothermalHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &pri
     u.d  = cons(m,IDN,k,j,i);
     u.mx = cons(m,IM1,k,j,i);
     u.my = cons(m,IM2,k,j,i);
-    u.mz = cons(m,IM3,k,j,i);
+    u.mz = cylindrical ? 0.0 : cons(m,IM3,k,j,i);
+    if (cylindrical && !only_testfloors) cons(m,IM3,k,j,i) = 0.0;
 
     // call c2p function
     HydPrim1D w;
@@ -139,6 +142,7 @@ void IsothermalHydro::ConsToPrim(DvceArray5D<Real> &cons, DvceArray5D<Real> &pri
 void IsothermalHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real> &cons,
                                  const int il, const int iu, const int jl, const int ju,
                                  const int kl, const int ku) {
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   int &nhyd  = pmy_pack->phydro->nhydro;
   int &nscal = pmy_pack->phydro->nscalars;
   int &nmb = pmy_pack->nmb_thispack;
@@ -150,7 +154,7 @@ void IsothermalHydro::PrimToCons(const DvceArray5D<Real> &prim, DvceArray5D<Real
     w.d  = prim(m,IDN,k,j,i);
     w.vx = prim(m,IVX,k,j,i);
     w.vy = prim(m,IVY,k,j,i);
-    w.vz = prim(m,IVZ,k,j,i);
+    w.vz = cylindrical ? 0.0 : prim(m,IVZ,k,j,i);
 
     // call p2c function
     HydCons1D u;

@@ -10,6 +10,8 @@
 //! the HydroSrcTerms() function.
 
 #include "athena.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/coordinates.hpp"
 #include "mesh/mesh.hpp"
 #include "driver/driver.hpp"
 #include "eos/eos.hpp"
@@ -25,6 +27,7 @@ TaskStatus Hydro::RKUpdate(Driver *pdriver, int stage) {
   int is = indcs.is, ie = indcs.ie;
   int js = indcs.js, je = indcs.je;
   int ks = indcs.ks, ke = indcs.ke;
+  const bool cylindrical = pmy_pack->pcoord->axisymmetric;
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
 
@@ -33,6 +36,8 @@ TaskStatus Hydro::RKUpdate(Driver *pdriver, int stage) {
   Real beta_dt = (pdriver->beta[stage-1])*(pmy_pack->pmesh->dt);
   int nmb1 = pmy_pack->nmb_thispack - 1;
   int nvar = nhydro + nscalars;
+  auto w0_ = w0;
+  auto &eos = peos->eos_data;
   auto u0_ = u0;
   auto u1_ = u1;
   auto flx1 = uflx.x1f;
@@ -51,7 +56,10 @@ TaskStatus Hydro::RKUpdate(Driver *pdriver, int stage) {
 
     // Add dF2/dx2
     // Fluxes must be summed in pairs to symmetrize round-off error in each dir
-    if (multi_d) {
+    if (cylindrical) {
+      const auto &s = mbsize.d_view(m);
+      divf += axisymmetric::FluxDifference(s, eos, w0_, flx2, m,n,j,i,js)/s.dx2;
+    } else if (multi_d) {
       divf += (flx2(m,n,k,j+1,i) - flx2(m,n,k,j,i))/mbsize.d_view(m).dx2;
     }
 

@@ -129,10 +129,29 @@ Hydro::Hydro(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   has_any_sts_diffusion = has_sts_viscosity || has_sts_conduction;
+  if (ppack->pcoord->axisymmetric) {
+    if (has_explicit_viscosity || has_explicit_conduction || has_any_sts_diffusion) {
+      std::cerr << "Axisymmetric hydro does not implement viscosity or conduction."
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (psrc && (psrc->self_gravity || psrc->rel_cooling ||
+                 (psrc->const_accel && psrc->const_accel_dir == 3))) {
+      std::cerr << "Axisymmetric hydro excludes self-gravity, relativistic cooling "
+                << "and azimuthal acceleration." << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
 
   // (3) read time-evolution option [already error checked in driver constructor]
   // Then initialize memory and algorithms for reconstruction and Riemann solvers
   std::string evolution_t = pin->GetString("time","evolution");
+
+  if (ppack->pcoord->axisymmetric && evolution_t == "kinematic") {
+    std::cerr << "Axisymmetric hydro requires pressure fluxes. Use evolution=dynamic."
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 
   // allocate memory for conserved and primitive variables
   // With AMR, maximum size of Views are limited by total device memory through an input

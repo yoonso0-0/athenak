@@ -186,6 +186,11 @@ void Hydro::InitSphereMask(ParameterInput *pin) {
   sm_vel1 = pin->GetOrAddReal("sphere_mask","vel1",0.0);
   sm_vel2 = pin->GetOrAddReal("sphere_mask","vel2",0.0);
   sm_vel3 = pin->GetOrAddReal("sphere_mask","vel3",0.0);
+  if (pmy_pack->pcoord->axisymmetric && sphere_mask_bc == SphereMaskBC::dirichlet &&
+      sm_vel3 != 0.0) {
+    std::cerr << "Axisymmetric hydro requires <sphere_mask>/vel3=0." << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   sm_eint = pin->GetOrAddReal("sphere_mask","eint",0.0);
   // spherical_wind target radial velocity (unused otherwise); sign: >0 outward (wind),
   // <0 inward (accretion)

@@ -9,6 +9,7 @@
 //! reads data from restart file, as well as re-initializing problem-specific data.
 
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <algorithm>
@@ -23,6 +24,9 @@
 #include "hydro/hydro.hpp"
 #include "mhd/mhd.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/coordinates.hpp"
+#include "coordinates/axisymmetric.hpp"
+#include "coordinates/cell_locations.hpp"
 #include "z4c/compact_object_tracker.hpp"
 #include "z4c/z4c.hpp"
 #include "radiation/radiation.hpp"
@@ -702,6 +706,7 @@ void ProblemGenerator::OutputErrors(ParameterInput *pin, Mesh *pm) {
 
   // compute errors for Hydro  -----------------------------------------------------------
   if (pmbp->phydro != nullptr) {
+    const bool cylindrical = pmbp->pcoord->axisymmetric;
     nvars = pmbp->phydro->nhydro;
 
     auto &is_ideal_ = pmbp->phydro->peos->eos_data.is_ideal;
@@ -724,6 +729,10 @@ void ProblemGenerator::OutputErrors(ParameterInput *pin, Mesh *pm) {
 
       Real vol = size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
 
+      if (cylindrical) {
+        const auto &s = size.d_view(m);
+        vol = axisymmetric::RingVolume(s, CellCenterX(j-js,nx2,s.x2min,s.x2max));
+      }
       // conserved variables:
       array_sum::GlobalSum evars;
       evars.the_array[IDN] = vol*fabs(u0_(m,IDN,k,j,i) - u1_(m,IDN,k,j,i));
@@ -844,6 +853,10 @@ void ProblemGenerator::OutputErrors(ParameterInput *pin, Mesh *pm) {
   Real vol=  (pmbp->pmesh->mesh_size.x1max - pmbp->pmesh->mesh_size.x1min)
             *(pmbp->pmesh->mesh_size.x2max - pmbp->pmesh->mesh_size.x2min)
             *(pmbp->pmesh->mesh_size.x3max - pmbp->pmesh->mesh_size.x3min);
+  if (pmbp->pcoord->axisymmetric) {
+    const auto &s = pm->mesh_size;
+    vol = M_PI*SQR(s.x2max)*(s.x1max-s.x1min);
+  }
   for (int i=0; i<nprev; ++i) l1_err[i] = l1_err[i]/vol;
   linfty_err /= vol;
 
@@ -897,9 +910,14 @@ void ProblemGenerator::OutputErrors(ParameterInput *pin, Mesh *pm) {
     std::fprintf(pfile, "%04d", pmbp->pmesh->mesh_indcs.nx1);
     std::fprintf(pfile, "  %04d", pmbp->pmesh->mesh_indcs.nx2);
     std::fprintf(pfile, "  %04d", pmbp->pmesh->mesh_indcs.nx3);
-    std::fprintf(pfile, "  %05d  %e %e", pmbp->pmesh->ncycle, rms_err, linfty_err);
+    // Retain round-trip precision for axisymmetric convergence tests while
+    // preserving the existing %e output format for Cartesian runs.
+    const int digits = pmbp->pcoord->axisymmetric
+                       ? std::numeric_limits<Real>::max_digits10 - 1 : 6;
+    std::fprintf(pfile, "  %05d  %.*e %.*e", pmbp->pmesh->ncycle,
+                 digits, rms_err, digits, linfty_err);
     for (int i=0; i<nprev; ++i) {
-      std::fprintf(pfile, "  %e", l1_err[i]);
+      std::fprintf(pfile, "  %.*e", digits, l1_err[i]);
     }
     std::fprintf(pfile, "\n");
     std::fclose(pfile);
