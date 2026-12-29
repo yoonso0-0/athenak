@@ -10,10 +10,11 @@
 //! or harmonic-sliced Cartesian KS (-DHARMONIC_SLICED_KS=ON).
 //!
 //! Documentation sits next to the code: the initial wind and the meaning of
-//! v_inf at InitialVelocity, boundaries at BhlBoundary, history output at
-//! BhlHistory, and mirror symmetry at BhlParameters. Spatial indices i, j are
-//! mesh components; I, J, K are Cartesian harmonic components (with
-//! HARMONIC_SLICED_KS), as in cartesian_harmonic.hpp.
+//! v_inf at InitialVelocity, boundaries at BhlBoundary, optional cooling at
+//! TargetTemperatureCooling, history output at BhlHistory, and mirror symmetry at
+//! BhlParameters. Spatial indices i, j are mesh components; I, J, K are
+//! Cartesian harmonic components (with HARMONIC_SLICED_KS), as in
+//! cartesian_harmonic.hpp.
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,7 @@
 #include "outputs/outputs.hpp"
 #include "parameter_input.hpp"
 #include "pgen/pgen.hpp"
+#include "srcterms/srcterms.hpp"
 
 namespace {
 
@@ -91,6 +93,8 @@ namespace {
 struct BhlParameters {
   // ux_inf and uz_inf are the coordinate u^x and u^z of the wind.
   Real rho_inf, eint_inf, ux_inf, uz_inf, wind_rmin;
+  // Proper cooling time (0 = no cooling) and target eint/rho.
+  Real cooling_tau, cooling_eps_target;
   Real volume_rmin;
   std::vector<Real> volume_radii;
   // In axisymmetry fold[] is zero and symmetry_factor is one.
@@ -123,12 +127,23 @@ constexpr Real kRShift = 0.0;
 #endif
 
 void BhlBoundary(Mesh *pm);
+void TargetTemperatureCooling(Mesh *pm, const Real bdt);
 void BhlHistory(HistoryData *pdata, Mesh *pm);
 
 [[noreturn]] void Fatal(const std::string &message) {
   std::cerr << "### FATAL ERROR in " << __FILE__ << std::endl
             << message << std::endl;
   std::exit(EXIT_FAILURE);
+}
+
+// Reject malformed values instead of silently converting them to zero (cooling off).
+Real ParseCoolingParameter(const std::string &name, const std::string &value) {
+  std::istringstream stream(value);
+  Real result;
+  char extra;
+  if (!(stream >> result) || !std::isfinite(result) || (stream >> extra))
+    Fatal("<problem>/" + name + " must be a finite number.");
+  return result;
 }
 
 std::vector<Real> ParseRadii(const std::string &name, std::string list) {
@@ -241,6 +256,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pmbp->pmhd != nullptr || pmbp->prad != nullptr || pmbp->pz4c != nullptr) {
     Fatal("gr_bhl requires fixed-metric GR hydro, without MHD or radiation.");
   }
+  const auto *psrc = pmbp->phydro->psrc;
+  if (psrc != nullptr && (psrc->rel_cooling || psrc->ism_cooling)) {
+    Fatal("gr_bhl does not support <hydro_srcterms>/rel_cooling or "
+          "ism_cooling. Use <problem>/cooling_tau for GR cooling.");
+  }
   const auto &coord = pmbp->pcoord->coord_data;
   const auto eos = pmbp->phydro->peos->eos_data;
   if (!eos.is_ideal || !std::isfinite(eos.gamma) || eos.gamma <= 1.0 ||
@@ -275,6 +295,26 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Fatal("Require rho_inf > 0, 0 <= v_inf < 1, and 0 < cs_inf^2 < gamma-1.");
   }
   bhl.eint_inf = bhl.rho_inf * SQR(cs_inf) / (eos.gamma * (gm1 - SQR(cs_inf)));
+  // Optional cooling toward the temperature at which the adiabatic sound speed
+  // is cooling_cs_target, by default that of the wind (see TargetTemperatureCooling).
+  bhl.cooling_tau = ParseCoolingParameter(
+      "cooling_tau", pin->GetOrAddString("problem", "cooling_tau", "0"));
+  if (bhl.cooling_tau < 0.0)
+    Fatal("<problem>/cooling_tau must be nonnegative (0 disables cooling).");
+  // Recompute derived defaults on restart. GetOrAddReal would store rounded values.
+  const Real cs_target = pin->DoesParameterExist("problem", "cooling_cs_target")
+      ? ParseCoolingParameter("cooling_cs_target",
+                              pin->GetString("problem", "cooling_cs_target"))
+      : cs_inf;
+  const Real cs2 = SQR(cs_target);
+  if (cs_target <= 0.0 || cs2 <= 0.0 || cs2 >= gm1)
+    Fatal("Require cooling_cs_target > 0 and cooling_cs_target^2 < gamma-1.");
+  const bool cooling = bhl.cooling_tau > 0.0;
+  if (cooling) {
+    bhl.cooling_eps_target = cs2 / (eos.gamma * (gm1 - cs2));
+    user_srcs = true;
+    user_srcs_func = TargetTemperatureCooling;
+  }
   // Coordinate u^i of the wind, not the primitive uu^i (see InitialVelocity).
   const Real inclination =
       pin->GetOrAddReal("problem", "wind_inclination", 0.0);
@@ -430,6 +470,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     std::cout << "GR BHL wind: rho_inf=" << bhl.rho_inf << " v_inf=" << v_inf
               << " cs_inf=" << cs_inf << " eint_inf=" << bhl.eint_inf
               << " inclination=" << inclination << " deg" << std::endl;
+    if (cooling) {
+      std::cout << "GR BHL cooling: tau=" << bhl.cooling_tau
+                << " target eint/rho=" << bhl.cooling_eps_target << std::endl;
+    }
   }
   if (restart)
     return;
@@ -674,6 +718,64 @@ void BhlBoundary(Mesh *pm) {
             u0(m, n, k, j, i) = sqrt_mg * u.d * w0(m, n, k, j, i);
         });
   }
+}
+
+//----------------------------------------------------------------------------------------
+// Fluid-frame cooling rate per unit volume, negative for heating:
+//   (eint - eint_target)/tau = rho (T - T_target)/((gamma-1) tau), T = P/rho,
+// with a uniform proper cooling time tau.
+KOKKOS_INLINE_FUNCTION
+Real CoolingRate(const Real rho, const Real eint, const Real tau,
+                 const Real eps_target) {
+  return (eint - rho * eps_target) / tau;
+}
+
+//----------------------------------------------------------------------------------------
+// Cooling (T > T_target) and heating (T < T_target), isotropic in the fluid
+// frame:
+//   nabla_mu T^mu_nu = -CoolingRate u_nu.
+// The evolved energy is sqrt(-g) (T^t_t + rho u^t), equal to -eint for gas at
+// rest in flat space, so cooling raises it (u_t < 0).
+//
+// The source is explicit and does not limit the time step. A forward-Euler step,
+// such as the first RK2 stage, overshoots T_target for dt > u^t tau, and RK2 is
+// unstable for dt > 2 u^t tau. Check dt << tau before using a small tau.
+void TargetTemperatureCooling(Mesh *pm, const Real bdt) {
+  const auto indcs = pm->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const auto size = pm->pmb_pack->pmb->mb_size;
+  const auto excision = pm->pmb_pack->pcoord->excision_floor;
+  const Real spin = pm->pmb_pack->pcoord->coord_data.bh_spin;
+  const auto w0 = pm->pmb_pack->phydro->w0;
+  auto u0 = pm->pmb_pack->phydro->u0;
+  const Real tau = bhl.cooling_tau, eps_target = bhl.cooling_eps_target;
+  par_for(
+      "bhl_cooling", DevExeSpace(), 0, pm->pmb_pack->nmb_thispack - 1, ks,
+      indcs.ke, js, indcs.je, is, indcs.ie,
+      KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+        if (excision(m, k, j, i))
+          return;
+        const Real x = CellCenterX(i - is, indcs.nx1, size.d_view(m).x1min,
+                                   size.d_view(m).x1max);
+        const Real y = CellCenterX(j - js, indcs.nx2, size.d_view(m).x2min,
+                                   size.d_view(m).x2max);
+        const Real z = CellCenterX(k - ks, indcs.nx3, size.d_view(m).x3min,
+                                   size.d_view(m).x3max);
+        Real glower[4][4], gupper[4][4];
+        ComputeMetricAndInverse(x, y, z, false, spin, glower, gupper);
+        const Real uu[3] = {w0(m, IVX, k, j, i), w0(m, IVY, k, j, i),
+                            w0(m, IVZ, k, j, i)};
+        Real u_upper[4], u_lower[4];
+        GetFourVelocity(glower, gupper, uu, u_upper, u_lower);
+
+        const Real loss = bdt * SqrtMinusDetMetric(glower, gupper) *
+                          CoolingRate(w0(m, IDN, k, j, i), w0(m, IEN, k, j, i),
+                                      tau, eps_target);
+        u0(m, IEN, k, j, i) -= loss * u_lower[0];
+        u0(m, IM1, k, j, i) -= loss * u_lower[1];
+        u0(m, IM2, k, j, i) -= loss * u_lower[2];
+        u0(m, IM3, k, j, i) -= loss * u_lower[3];
+      });
 }
 
 //----------------------------------------------------------------------------------------

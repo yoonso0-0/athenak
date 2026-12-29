@@ -71,6 +71,12 @@ nscalars = 0
 rho_inf = 1.0
 v_inf = 0.2
 cs_inf = 0.05
+# Optional cooling toward the temperature with adiabatic sound speed
+# cooling_cs_target (default cs_inf), with uniform proper cooling time
+# cooling_tau (in M). The source is explicit and does not limit dt: keep
+# dt << cooling_tau.
+# cooling_tau = 10.0
+# cooling_cs_target = 0.05
 user_hist = true
 flux_nlev = 5
 flux_ninterp = -1
