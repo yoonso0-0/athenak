@@ -113,6 +113,14 @@ the evolved horizon fluxes at 128 and 512 bins.
 (cd build-axis && python3 -m pytest -q ../tst/test_suite/gr/test_gr_bhl_axisymmetric.py)
 ```
 
+The cooling tests use a single $16\times8$ block and at most three steps per
+run. They check relaxation, the energy and momentum source, integrated cooling
+and heating, restarts and input validation.
+
+```sh
+(cd build-axis && python3 -m pytest -q ../tst/test_suite/gr/test_gr_bhl_cooling_cpu.py)
+```
+
 The uniform flow, radial shock and [Michel (1972)](https://inspirehep.net/literature/2731893)
 accretion tests use the built-in problem generators. Run the following from
 the repository root, using a fresh build directory.
