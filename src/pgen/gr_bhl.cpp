@@ -52,8 +52,8 @@ struct VolumeHistoryGroup {
   const char *labels[3];
 };
 
-// Group g owns columns 3g..3g+2 of VolumeSum; kVolumeGroups lists the groups in
-// this order.
+// Group g owns columns 3g..3g+2 of VolumeSum. The optional cooling group
+// contains three scalars; all other groups are spatial vectors.
 enum VolumeGroupIndex {
   kGroupGr,
   kGroupNewtonian,
@@ -62,6 +62,7 @@ enum VolumeGroupIndex {
   kGroupGrHarmonic,
   kGroupDeltaTHarmonic,
 #endif
+  kGroupCooling,
   kVolumeGroupCount
 };
 
@@ -73,6 +74,7 @@ constexpr VolumeHistoryGroup kVolumeGroups[] = {
     {"gr_harmonic-", {"GrH_X", "GrH_Y", "GrH_Z"}},
     {"delta_T_harmonic-", {"dT^T_X", "dT^T_Y", "dT^T_Z"}},
 #endif
+    {"cooling-", {"Lcool", "Lloss", "Lheat"}},
 };
 static_assert(sizeof(kVolumeGroups) / sizeof(kVolumeGroups[0]) ==
                   kVolumeGroupCount,
@@ -129,6 +131,11 @@ constexpr Real kRShift = 0.0;
 void BhlBoundary(Mesh *pm);
 void TargetTemperatureCooling(Mesh *pm, const Real bdt);
 void BhlHistory(HistoryData *pdata, Mesh *pm);
+
+// Number of volume history groups in use.
+int NumVolumeGroups() {
+  return bhl.cooling_tau > 0.0 ? kVolumeGroupCount : kGroupCooling;
+}
 
 [[noreturn]] void Fatal(const std::string &message) {
   std::cerr << "### FATAL ERROR in " << __FILE__ << std::endl
@@ -460,8 +467,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         Fatal("Each volume radius must exceed volume_rmin after the outer "
               "cutoff.");
       }
-      for (const auto &group : kVolumeGroups) {
-        user_hist_tags.push_back(group.tag_prefix + std::to_string(n));
+      for (int g = 0; g < NumVolumeGroups(); ++g) {
+        user_hist_tags.push_back(kVolumeGroups[g].tag_prefix +
+                                 std::to_string(n));
       }
     }
   }
@@ -1027,6 +1035,11 @@ void SurfaceHistory(HistoryData *pdata, Mesh *pm, Grid &grid) {
 //   GrH_I: Gr_i with d_i g replaced by the Lie derivative of the mesh metric
 //     along the harmonic translations xi_I = Lambda^i_I partial_i;
 //   dT^T_I: dT^t_i projected onto xi_I.
+// With cooling, also
+//   Lcool = -int sqrt(-g) CoolingRate u_t d^3x (net Killing energy removed
+//     from the gas per unit mesh time, in the same convention as edot).
+//   Lloss and Lheat use max(CoolingRate, 0) and max(-CoolingRate, 0),
+//     respectively, so Lcool = Lloss - Lheat.
 void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
                             const Real outer_radius, VolumeSum &sum) {
   const auto indcs = pm->mb_indcs;
@@ -1038,6 +1051,8 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
   const Real rho_inf = bhl.rho_inf, eint_inf = bhl.eint_inf,
              ux_inf = bhl.ux_inf, uz_inf = bhl.uz_inf,
              wind_rmin = bhl.wind_rmin;
+  const Real cooling_tau = bhl.cooling_tau,
+             cooling_eps_target = bhl.cooling_eps_target;
   const int nji = indcs.nx2 * indcs.nx1;
   const bool cylindrical = pm->pmb_pack->pcoord->axisymmetric;
   const int nkji = indcs.nx3 * nji;
@@ -1127,6 +1142,18 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
               volume_weight * delta_momentum[p];
         }
 
+        if (cooling_tau > 0.0) {
+          const Real rate =
+              CoolingRate(rho, eint, cooling_tau, cooling_eps_target);
+          // Split by the fluid-frame rate, even where u_t changes sign.
+          const Real power = -volume_weight * rate * u_lower[0];
+          accum.the_array[3 * kGroupCooling] += power;
+          if (rate > 0.0)
+            accum.the_array[3 * kGroupCooling + 1] += power;
+          else
+            accum.the_array[3 * kGroupCooling + 2] -= power;
+        }
+
 #if HARMONIC_SLICED_KS_ENABLED
         // Convert the source term and the momentum change above to Cartesian
         // harmonic coordinates X^I, with Lambda^i_I = dx_KS^i/dX^I:
@@ -1172,12 +1199,13 @@ void IntegrateVolumeHistory(Mesh *pm, const Real inner_radius,
 }
 
 // One group of volume N (tags gr-N, newtonian-N, delta_T-N, and with
-// HARMONIC_SLICED_KS gr_harmonic-N, delta_T_harmonic-N). The volumes are
-// nested: volume_rmin (default horizon) < r_BL < volume_radii[N] (default
-// flux_radii, capped by volume_integral_rmax).
+// HARMONIC_SLICED_KS gr_harmonic-N, delta_T_harmonic-N; with cooling also
+// cooling-N). The volumes are nested: volume_rmin
+// (default horizon) < r_BL < volume_radii[N] (default flux_radii, capped by
+// volume_integral_rmax).
 void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
-  const int volume = volume_tag / kVolumeGroupCount;
-  const int group = volume_tag % kVolumeGroupCount;
+  const int volume = volume_tag / NumVolumeGroups();
+  const int group = volume_tag % NumVolumeGroups();
   const Real rmin = bhl.volume_rmin, rmax = bhl.volume_radii[volume];
 
   // One integral yields every group of a volume. Reuse it while the volume and
@@ -1191,13 +1219,13 @@ void VolumeHistory(HistoryData *pdata, Mesh *pm, const int volume_tag) {
     cached_cycle = pm->ncycle;
   }
 
-  pdata->nhist = 3;
   pdata->symmetry_factor = bhl.symmetry_factor;
   pdata->header_params = {{"rin", rmin}, {"rout", rmax}};
+  pdata->nhist = 3;
   for (int d = 0; d < 3; ++d) {
     pdata->label[d] = kVolumeGroups[group].labels[d];
-    const bool vanishes =
-        bhl.fold[d] != 0 || (pm->pmb_pack->pcoord->axisymmetric && d > 0);
+    const bool vanishes = group != kGroupCooling &&
+        (bhl.fold[d] != 0 || (pm->pmb_pack->pcoord->axisymmetric && d > 0));
     pdata->hdata[d] =
         vanishes ? 0.0 : bhl.symmetry_factor * sum.the_array[3 * group + d];
   }

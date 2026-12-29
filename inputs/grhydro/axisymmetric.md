@@ -58,6 +58,27 @@ gravitational source on the gas from the horizon to $16M$. This is one term
 in the axial momentum budget. The surface momentum flux and the change in
 gas momentum are recorded separately.
 
+### Cooling histories
+
+Set `cooling_tau > 0` in `<problem>` to relax the gas toward the temperature
+specified by `cooling_cs_target` (default `cs_inf`). The time scale is uniform
+in the fluid frame. The source is explicit, so choose a timestep much shorter
+than `cooling_tau`.
+
+With user histories enabled, each `cooling-N.hst` covers the same volume as
+`gr-N.hst`. After `time` and `dt`, the columns give instantaneous rates of
+Killing energy transfer per unit mesh time.
+
+- `Lcool` is the net energy removed from the gas.
+- `Lloss` counts cooling in gas above the target temperature.
+- `Lheat` counts heating in gas below the target temperature.
+
+`Lcool = Lloss - Lheat` up to roundoff. All three include gas at the density
+or pressure floor. They measure the thermal source applied to the gas and
+exclude any energy restored by floor enforcement. To check floor sensitivity,
+compare time averages over the same steady interval after lowering both floors
+by the same factor.
+
 ### Surface histories
 
 For each flux radius, `MeridionalGrid` divides the half-circle from $+x_1$ to
